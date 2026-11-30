@@ -657,6 +657,9 @@ PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_SOFT_TEX_DUMMY=1" \
 
 # framebuffer read/blend/pack/store off, z-test and z-writes untouched
 ... -DESP_SOFT_NO_PLOT ...
+
+# Q16.16 per-fragment loop instead of float (opt-in; measured slower here)
+... -DESP_SOFT_FIXED ...
 ```
 
 - `-DESP_SOFT_TEX_DUMMY` makes `tex_get()` return a constant. Because it is
@@ -667,6 +670,13 @@ PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_SOFT_TEX_DUMMY=1" \
   z-write, so `tris`, `frag`, `pass` and the geometry stay identical and the
   only difference is the framebuffer traffic. An asm barrier keeps the combiner
   result live, so shading is still measured.
+- `-DESP_SOFT_FIXED` switches the whole fragment loop to Q16.16 (integer
+  interpolants, Q8.24 depth, integer combiner and sampler). It is opt-in
+  because it measured **23 % slower** on this chip (209.8 vs 169.9 ms at
+  320×240/BOB, 228 vs 185 cycles/fragment): the FPU multiplies in one cycle,
+  a Q16.16 multiply takes four instructions. Use it to re-take the comparison
+  on another target, not to make this build faster. `bench/RESULTS.md`,
+  2026-11-30.
 - `pass` and `texel` come out 401 lower in every texture-dummy run. That is not
   noise: the dummy's opaque alpha makes `draw_pixel_blend_edge_zwrite` write z
   more often than real cut-outs do, so 0.2 % of later fragments stop passing.

@@ -317,9 +317,8 @@ BOB, 320×240, 30 frames, 170.3 ms raster, 185 cycles/fragment:
 
 ## Next, in order
 
-1. Fixed point (item 8) in the q16.16 form `03-renderer-spec.md` §4/§5
-   specifies. There are no per-fragment calls left; `__divsf3` in setup is part
-   of the same change. Expect it to attack 118 of the 170 ms.
+1. ~~Fixed point (item 8)~~ — **done 2026-11-30, rejected**: the Q16.16 loop
+   measures 209.8 ms against 169.9 ms for float in BOB. See the status below.
 2. Framebuffer traffic, the other measured half: the 47 ms read-modify-write.
    First candidate is moving the z-buffer (150 KB) to internal SRAM — it is a
    read *and* a write per fragment and is no longer needed by the display path;
@@ -330,5 +329,37 @@ BOB, 320×240, 30 frames, 170.3 ms raster, 185 cycles/fragment:
 4. Item 9 (dual-core band split) if 30 fps at 320x240 is still the goal; the
    raster would need to be ≈66 ms to fit two per frame, and the measured floor
    for perfect fixed point is 57.
+
+---
+
+# Status — item 8 (Q16.16) measured and rejected (2026-11-30)
+
+The full Q16.16 fragment loop was built behind `-DESP_SOFT_FIXED` and measured
+in BOB at 320×240: **209.8 ms raster / 228 cycles per fragment** against
+**169.9 ms / 185** for the float loop. Isolating the texture path shows
++27.7 ms there and +11.8 ms in interpolation/combiner/z. The S3 FPU executes
+float mul/add/trunc in one cycle; a Q16.16 multiply takes four instructions,
+and the hot loop had no float compares to remove in the first place. Full table
+and the two failed attempts at register pressure: `bench/RESULTS.md`,
+2026-11-30.
+
+The float loop is back as the default and re-verified bit-identical to the
+pre-item-8 reference (`5b1965b5`, 169.9 ms).
+
+## Next, in order
+
+1. **Framebuffer traffic** — the 47.3 ms read-modify-write, 28 % of the raster
+   and the part fixed point could not touch. Measure before choosing: the
+   z-buffer is 150 KB at 320×240 and the internal heap has ≈82 KB free with a
+   30 KB largest block, so a single internal z-buffer does not fit. Candidates
+   are chunking it through several internal blocks (6 × 25 KB) with an index
+   translation, or evaluating the 160×120 layout where both buffers are
+   38.4 KB and fit.
+2. **Re-evaluate 240×180 vs 320×240 (D3)** on BOB with the final renderer.
+3. **Item 9 (dual-core band split)** if 30 fps at 320×240 is still the goal.
+   The float raster is 170 ms/frame; a band split halves the CPU work, but the
+   measured floor for a perfect rewrite was ~57 ms, so 320×240 still lands near
+   10 fps and 160×120 / 160×2 remain the playable modes.
+4. Texcache format (RGBA5551) is still not worth 5.6 % on its own.
 
 ---

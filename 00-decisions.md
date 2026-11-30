@@ -86,13 +86,15 @@ re-taken on that scene before it is frozen.
 
 ## D4 — Fixed point or float in the rasteriser?
 
-**Recommendation: Q16.16 fixed point for all per-pixel work; float above the
-`draw_triangles()` seam.**
+**Recommendation (revised 2026-11-30): float for all per-pixel work. Q16.16 is
+implemented behind `-DESP_SOFT_FIXED`, but measured 23 % slower on the S3.**
 
-The S3 has an FPU, so float is not catastrophic, but fixed point gives
-deterministic comparisons, uses the 32-bit MACs better, and avoids the
-`__divsf3`/`__eqsf2` style library calls that `-ffast-math` does not remove.
-Jet already demonstrates it works well here.
+The original case was that the S3 has an FPU, so float is not catastrophic, but
+fixed point would give deterministic comparisons, use the 32-bit MACs better,
+and avoid `__divsf3`/`__eqsf2` calls. It was built and measured on the board;
+the FPU wins. The paragraphs below are the original rationale, kept because
+they describe a target without an FPU; the measurement is at the end of this
+section.
 
 **Measured support for this (2026-11-29), and a correction.** The inner loop
 did call `1.f / p[3]` per fragment, and replacing it with `recip0.s` + two
@@ -120,12 +122,23 @@ makes item 6 the prerequisite — folding the combiner into the `rast_fn_N`
 variants is what lets a fixed-point loop keep its interpolants in registers
 instead of a `float p[nprops]` array in PSRAM-backed stack.
 
-**Would change if:** the fixed-point conversion proves bug-prone in setup
-(it is not — it is per-triangle, 800 times a frame, easy to unit test). The
-interpolant format is the part that carries precision risk, and the reference
-gate for it already exists: `tools/compare_frames.py` compares two builds'
-pixels exactly (0/76,800 after RGB565), so a fixed-point build can be held to
-the same standard rather than to "looks about right".
+**Built and measured (2026-11-30), and rejected.** `-DESP_SOFT_FIXED` holds a
+complete Q16.16 fragment loop (integer interpolants, Q8.24 depth, integer
+combiner and sampler). At 320×240 in BOB it measures **209.8 ms / 228 cycles
+per fragment against 169.9 ms / 185 for float**. Removing the texture path
+accounts for +27.7 ms of the +39.6 ms: a Q16.16 multiply is four instructions
+(`mull`+`mulsh`+`ssai`+`src`) where the FPU does `mul.s`, `add.s` and
+`trunc.s` in one cycle each. The loop has no float compares to remove — its
+z-test and clamps are already integer — so the predicted win does not exist on
+this core. `bench/RESULTS.md` has the full table (including `-O2` and the
+constant-index variant). The switch stays for a target without a 1-cycle FPU.
+
+**Would change if:** the target CPU loses its FPU (or gets a multi-cycle float
+multiply), or the loop is restructured so the interpolants live in registers
+rather than a `p[]` array whose address is passed to the combiner. It is not
+bug-prone and it is easy to gate: `tools/compare_frames.py` compares two builds'
+pixels exactly (0/76,800 after RGB565), so a future fixed-point build can be
+held to the same standard rather than to "looks about right".
 
 ---
 

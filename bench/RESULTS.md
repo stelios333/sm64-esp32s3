@@ -22,6 +22,87 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-11-30  Tier 2 item 8: Q16.16 fragment loop — built, measured, rejected
+
+The plan expected fixed point to attack 118 of the 170 ms in BOB
+(interpolation, texture coordinate math and texel-dependent arithmetic). The
+whole loop was built and measured at 320×240. It is **23 % slower** on this
+chip, so float stays the default.
+
+### What was built
+
+`src/softrast/gfx_soft.c`, behind `-DESP_SOFT_FIXED` (opt-in; the default build
+is the unchanged float loop):
+
+- interpolants in Q16.16: `p_f[nprops]`, `dp_f[nprops]`, one integer add per
+  property per pixel, and the combiner takes `(int32_t w, const int32_t
+  *props)`, so no float→int conversion at the combiner;
+- depth in Q8.24 (`pz`, `dpz`) rather than Q16.16. z/w is 0..1, and a nearly
+  flat floor can have dz/dx ≈ 1e-5; rounding that gradient to 1/65536 would
+  drift more than the decal offset (−32) across a long span, and Q8.24 makes
+  the same rounding a 0.1 % error;
+- colours use one `mulsh` (`(int64) q * w >> 32`); UVs use one Q16.16 multiply
+  (`mull`+`mulsh`+`ssai`+`src`) before the sampler scales by the texture size;
+- triangle setup stays float (once per triangle) and each scanline re-derives
+  its interpolants from the float edge state, so a rounded gradient cannot
+  accumulate across rows;
+- the texrect path and `-DESP_SOFT_NO_INLINE_SAMPLER` keep the float sampler.
+
+### Measured
+
+320×240, BOB, 30 frames, no input during the run, `-e tdeck-soft`:
+
+| build | raster/frame | cycles/fragment | checksum |
+|---|---|---|---|
+| float (baseline, re-measured in this session) | 169.9 ms | 185 | `5b1965b5` |
+| Q16.16 | 211.2 ms | 230 | `59451c9e` |
+| Q16.16 + constant-index property steps | 209.8 ms | 228 | `59451c9e` |
+| Q16.16, `-O2` instead of `-Os` | 224.9 ms | 245 | `5942b998` |
+| float, texture path removed | 114.1 ms | — | — |
+| Q16.16, texture path removed | 125.9 ms | 137 | — |
+
+- Full frame: **+39.6 ms (+23 %)**, 185 → 228 cycles/fragment.
+- The loss is mostly the texture path: removing it costs 56.2 ms in float but
+  83.9 ms in Q16.16, i.e. **+27.7 ms** for coordinate scaling and the texel
+  path. Interpolation + combiner + z-test is +11.8 ms.
+- Fixed point changes the image slightly: **32 more fragments pass** the z-test
+  (`pass 198358` vs `198326`) because Q8.24 depth quantises differently, and
+  the checksum changes. It is not a pixel-exact transformation.
+
+### Why it loses
+
+The ESP32-S3 has a single-precision FPU: `mul.s`, `add.s` and `trunc.s` are one
+instruction each. A Q16.16 multiply needs four (`mull`, `mulsh`, `ssai`, `src`)
+because the result is a 64-bit intermediate shifted by 16. The hot loop has no
+float compares to remove (the z-test is already integer, and there are no
+`__eqsf2` calls in it); its float work is multiplication and truncation, which
+is exactly what the FPU is good at. Colour properties *do* get cheaper
+(`mulsh` replaces `mul.s`+`trunc.s`), but there are only 4–6 per fragment, and
+the two UV scalings plus depth conversion and extra stack pressure cancel it.
+
+Two attempts at the stack pressure were also measured:
+
+- `#pragma GCC unroll 12` / `_Pragma` on the property loops: ignored at `-Os`
+  (211.2 → 210.9 ms, within run-to-run noise, identical object code).
+- Constant-index statements (`FIX_PROP_LIST`) instead of a loop over `i`:
+  −1.1 ms. `p_f[]` still cannot be scalarised because its address is passed to
+  the combiner, so the frame keeps both the float setup arrays and the integer
+  interpolants; the loop body has ≈120 memory operations against ≈83 in the
+  float version.
+- `-O2` is worse for this code, and it changes FP contraction enough to alter
+  the frame (219950 fragments, checksum `5942b998`), so it is not a free global
+  flag either.
+
+### Decision
+
+Float stays the default; `-DESP_SOFT_FIXED` keeps the Q16.16 path for a
+non-FPU target (see `00-decisions.md` D4). The four `__divsf3` calls in triangle
+setup are 0.3 % of the frame (1,047 triangles × 4 × ~25 cycles ≈ 0.44 ms), so
+they do not justify the rewrite on their own. The next measured item is the
+47.3 ms framebuffer read-modify-write that fixed point cannot touch.
+
+---
+
 ## 2026-11-30  Tier 2 item 6 re-run in Bob-omb Battlefield, and the texture sampler
 
 Item 6 (instantiate the scanline loop per property/combiner/plotter triple) was

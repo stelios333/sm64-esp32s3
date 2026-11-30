@@ -138,8 +138,18 @@ struct Texture;
 typedef Color4 (*sample_fn_t)(const struct Texture * const, const int, const int);
 // pixel drawing function: does blending, zwriting, alpha edge checking or whatever else, then plots pixel
 typedef void (*draw_fn_t)(const int idx, uint16_t uz, const Color4 src);
-// color combiner: takes float vertex properties and obtains final fragment color from them
+// color combiner: takes vertex properties and obtains the fragment colour.
+// The type of the interpolants is the item-8 fixed-point switch. Float is the
+// default because it is faster on this chip: the ESP32-S3 has a single-precision
+// FPU where mul.s/add.s/trunc.s are single instructions, while a Q16.16 multiply
+// is mull+mulsh+ssai+src. Measured 2026-11-30 at 320x240/BOB: float 169.9 ms,
+// Q16.16 209.8 ms. -DESP_SOFT_FIXED builds the fixed path for a non-FPU target
+// or for re-measuring; it is not the shipping configuration.
+#ifdef ESP_SOFT_FIXED
+typedef Color4 (*combine_fn_t)(const int32_t w, const int32_t *props);
+#else
 typedef Color4 (*combine_fn_t)(const float z, const float *props);
+#endif
 // rasterizer: walks the triangle and interpolates a fixed amount of vertex properties
 typedef void (*rast_fn_t)(const struct Tri tri);
 
@@ -289,6 +299,53 @@ static inline float fclamp01(const float v) {
 
 static inline uint16_t u16clamp(const int v) {
     return (v < 0) ? (uint16_t)0 : (v > 0xFFFF) ? (uint16_t)0xFFFF : (uint16_t)v;
+}
+
+/* Q16.16 interpolation (tier 2 item 8) */
+
+// These implement the opt-in Q16.16 fragment loop (-DESP_SOFT_FIXED). The
+// premise was that float->int conversions and float compares cost more than a
+// 32-bit multiply; measured on the S3 that is false (mul.s/add.s/trunc.s are
+// one cycle each, a Q16.16 multiply is four instructions), so the fixed path is
+// 23 % slower and is not the default. See bench/RESULTS.md, 2026-11-30.
+//
+// The triangle setup stays in float (it runs once per triangle), and each
+// scanline re-derives its interpolants from the float edge state, so the
+// fixed-point gradient quantisation never accumulates across rows.
+#define FIX16_ONE 65536
+
+// Round to nearest rather than truncating: gradients are often tiny (a texel
+// coordinate can move by 1/1000 per pixel), and a truncated gradient biases the
+// whole span in one direction.
+static inline int32_t fix16_from_float(const float f) {
+    return (int32_t) (f * (float) FIX16_ONE + (f < 0.f ? -0.5f : 0.5f));
+}
+
+static inline int32_t fix16_mul(const int32_t a, const int32_t b) {
+    return (int32_t) (((int64_t) a * (int64_t) b) >> 16);
+}
+
+// Colour properties arrive as 0..255 in the integer part (gfx_pc leaves them in
+// that range), so after the two Q16.16 scalings the 8-bit value is 32 bits down.
+static inline uint8_t fix16_col(const int32_t q, const int32_t w) {
+    return (uint8_t) (((int64_t) q * (int64_t) w) >> 32);
+}
+
+// Q16.16 * integer -> integer, truncating toward zero to match the float path's
+// `(int)` cast. The +0xFFFF on a negative product turns the arithmetic shift
+// into a truncating divide.
+static inline int fix16_to_int(const int32_t q, const int scale) {
+    const int64_t t = (int64_t) q * (int64_t) scale;
+    return (int) ((t + (t < 0 ? 0xFFFF : 0)) >> 16);
+}
+
+// Depth gets 24 fractional bits rather than 16. z/w spans 0..1, so Q8.24 has
+// room, and it matters: a nearly flat floor can have dz/dx ~ 1e-5, where
+// rounding the gradient to 1/65536 would be a 50 % error and drift the 16-bit
+// z by more than the decal offset (-32) across a long span. Q8.24 makes the
+// same rounding a 0.1 % error.
+static inline int32_t fix24_from_float(const float f) {
+    return (int32_t) (f * 16777216.f + (f < 0.f ? -0.5f : 0.5f));
 }
 
 static inline int iwrap0w(const int x, const int wrap) {
@@ -498,9 +555,45 @@ Color4 tex_sample_inline(const struct Texture * const tex, const float u, const 
 #define tex_sample_inline tex_sample_nearest
 #endif
 
+// Q16.16 sampler for the item-8 fragment loop. Same wrap logic as
+// tex_sample_inline(); the only new piece is scaling the coordinate by the
+// texture size in integers. Kept separate from the float sampler because the
+// texrect path and the -DESP_SOFT_NO_INLINE_SAMPLER A/B still need that one.
+static inline __attribute__((always_inline))
+Color4 tex_sample_fixed(const struct Texture * const tex, const int32_t u, const int32_t v) {
+#ifdef ESP_SOFT_TEX_DUMMY
+#if ESP_SOFT_TEX_DUMMY == 2
+    int x = fix16_to_int(u, tex->w);
+    int y = fix16_to_int(v, tex->h);
+    (void) x; (void) y;
+    return (Color4) {{ .r = (uint8_t) x, .g = (uint8_t) y, .b = 0x80, .a = 0xFF }};
+#else
+    (void) tex; (void) u; (void) v;
+    return (Color4) {{ .r = 128, .g = 128, .b = 128, .a = 0xFF }};
+#endif
+#else
+    int x = fix16_to_int(u, tex->w);
+    int y = fix16_to_int(v, tex->h);
+
+    switch (tex->wrap_mode_x) {
+        case WRAP_REPEAT: x &= tex->wrap_w; break;
+        case WRAP_CLAMP:  x = iclamp0w(x, tex->wrap_w); break;
+        default:          x = imirror0w(x, tex->wrap_w); break;
+    }
+    switch (tex->wrap_mode_y) {
+        case WRAP_REPEAT: y &= tex->wrap_h; break;
+        case WRAP_CLAMP:  y = iclamp0w(y, tex->wrap_h); break;
+        default:          y = imirror0w(y, tex->wrap_h); break;
+    }
+    return tex_get(tex, x, y);
+#endif
+}
+
 /* color combiners */
 
 #define tex_sample tex_sample_nearest
+
+#ifndef ESP_SOFT_FIXED
 
 // The combiners stay in 8-bit components and return a Color4: alpha has to
 // survive to the plotter, because the alpha-blended shaders use it (and the
@@ -602,6 +695,126 @@ static inline __attribute__((always_inline)) Color4 combine_tex_tex_rgba(const f
     const uint8_t r = props[2] * z;
     return rgba_lerp(tc1, tc2, r);
 }
+
+#else /* ESP_SOFT_FIXED: Q16.16 combiners (tier 2 item 8, measured slower) */
+
+// Same combiners, integer. `w` is the un-perspective factor (the reciprocal of
+// the interpolated 1/w), Q16.16; props are Q16.16 too. Colour properties carry
+// 0..255 in the integer part (gfx_pc leaves them in that range), so a colour
+// takes two scalings (fix16_col) while a texture coordinate takes one
+// (fix16_mul) before the sampler scales it by the texture size.
+static inline __attribute__((always_inline)) Color4 combine_rgb(const int32_t w, const int32_t *props) {
+    return (Color4) {{ .r = fix16_col(props[0], w), .g = fix16_col(props[1], w),
+                       .b = fix16_col(props[2], w), .a = 0xFF }};
+}
+
+static inline __attribute__((always_inline)) Color4 combine_rgba(const int32_t w, const int32_t *props) {
+    return (Color4) {{ .r = fix16_col(props[0], w), .g = fix16_col(props[1], w),
+                       .b = fix16_col(props[2], w), .a = fix16_col(props[3], w) }};
+}
+
+static inline __attribute__((always_inline)) Color4 combine_fog_rgb(const int32_t w, const int32_t *props) {
+    const uint8_t fog = fix16_col(props[0], w);
+    const Color4 c = (Color4) {{ .r = fix16_col(props[1], w), .g = fix16_col(props[2], w),
+                                 .b = fix16_col(props[3], w), .a = 0xFF }};
+    return rgba_blend(fog_color, c, fog);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_fog_rgba(const int32_t w, const int32_t *props) {
+    const uint8_t fog = fix16_col(props[0], w);
+    const Color4 c = (Color4) {{ .r = fix16_col(props[1], w), .g = fix16_col(props[2], w),
+                                 .b = fix16_col(props[3], w), .a = fix16_col(props[4], w) }};
+    return rgba_blend(fog_color, c, fog);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_rgba_rgba(const int32_t w, const int32_t *props) {
+    const Color4 ca = (Color4) {{ .r = fix16_col(props[0], w), .g = fix16_col(props[1], w),
+                                  .b = fix16_col(props[2], w), .a = fix16_col(props[3], w) }};
+    const Color4 cb = (Color4) {{ .r = fix16_col(props[4], w), .g = fix16_col(props[5], w),
+                                  .b = fix16_col(props[6], w), .a = fix16_col(props[7], w) }};
+    return rgba_modulate(ca, cb);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex(const int32_t w, const int32_t *props) {
+    return tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_fog(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const uint8_t fog = fix16_col(props[2], w);
+    return rgba_blend(fog_color, tc, fog);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
+                                  .b = fix16_col(props[4], w), .a = 0xFF }};
+    return rgba_modulate(tc, cc);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgb(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const uint8_t fog = fix16_col(props[2], w);
+    const Color4 cc = (Color4) {{ .r = fix16_col(props[3], w), .g = fix16_col(props[4], w),
+                                  .b = fix16_col(props[5], w), .a = 0xFF }};
+    return rgba_blend(fog_color, rgba_modulate(tc, cc), fog);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb_decal(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
+                                  .b = fix16_col(props[4], w), .a = 0xFF }};
+    return rgba_blend(tc, cc, tc.a);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
+                                  .b = fix16_col(props[4], w), .a = fix16_col(props[5], w) }};
+    return rgba_modulate(tc, cc);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba_texa(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
+                                  .b = fix16_col(props[4], w), .a = 0xFF }};
+    return rgba_modulate(tc, cc);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgba(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const uint8_t fog = fix16_col(props[2], w);
+    const Color4 cc = (Color4) {{ .r = fix16_col(props[3], w), .g = fix16_col(props[4], w),
+                                  .b = fix16_col(props[5], w), .a = fix16_col(props[6], w) }};
+    return rgba_blend(fog_color, rgba_modulate(tc, cc), fog);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba_decal(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
+                                  .b = fix16_col(props[4], w), .a = fix16_col(props[5], w) }};
+    return rgba_blend(tc, cc, tc.a);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb_rgb(const int32_t w, const int32_t *props) {
+    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+    const Color4 cc1 = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
+                                   .b = fix16_col(props[4], w), .a = 0xFF }};
+    const Color4 cc2 = (Color4) {{ .r = fix16_col(props[5], w), .g = fix16_col(props[6], w),
+                                   .b = fix16_col(props[7], w), .a = 0xFF }};
+    return rgba_lerp(cc2, cc1, tc.r);
+}
+
+static inline __attribute__((always_inline)) Color4 combine_tex_tex_rgba(const int32_t w, const int32_t *props) {
+    const int32_t u = fix16_mul(props[0], w);
+    const int32_t v = fix16_mul(props[1], w);
+    const Color4 tc1 = tex_sample_fixed(cur_tex[0], u, v);
+    const Color4 tc2 = tex_sample_fixed(cur_tex[1], u, v);
+    const uint8_t r = fix16_col(props[2], w);
+    return rgba_lerp(tc1, tc2, r);
+}
+
+#endif /* ESP_SOFT_FIXED */
 
 // Maps a CombineId back to the function pointer. The ID is what the
 // specialised rasterisers are keyed on (item 6); the pointer stays so the
@@ -715,6 +928,7 @@ static uint8_t census_sample1 = 11;
 #define ESP_CENSUS_PASS()      do { } while (0)
 #endif
 
+#ifndef ESP_SOFT_FIXED
 #define R_RASTERIZE_TRI_SEG(y_a, y_b, nprops, COMBINE, PLOT) \
     register int y = y_a; \
     register int y_end = y_b; \
@@ -753,6 +967,77 @@ static uint8_t census_sample1 = 11;
         ++y; \
     }
 
+#else /* ESP_SOFT_FIXED: measured 2026-11-30 at 209.8 ms vs 169.9 ms for float */
+// Q16.16 variant (tier 2 item 8). The scanline setup stays in float: it runs
+// once per row and the outer rasteriser owns the edge state, but everything
+// inside the per-fragment loop is integer. Each row is re-derived from the
+// float edge state, so a rounded gradient cannot accumulate drift across rows,
+// and depth uses Q8.24 (see fix24_from_float) so it cannot drift across a span
+// either.
+//
+// Constant property indices in the fragment loop. A loop over `i` defeats
+// scalar replacement at -Os, so p_f[]/dp_f[] stay in stack memory and every
+// fragment pays a load/store pair per property - that is what made the first
+// fixed-point attempt (211 ms) slower than the float rasteriser (170 ms).
+// `#pragma GCC unroll` is ignored at -Os, so the properties are written out.
+#define FIX_DP(k, n)      if ((n) > (k)) dp_f[k] = fix16_from_float(dp[k].x);
+#define FIX_PRESTEP(k, n) if ((n) > (k)) p_f[k] = fix16_from_float(p_a[k] + dx * dp[k].x);
+#define FIX_STEP(k, n)    if ((n) > (k)) p_f[k] += dp_f[k];
+#define FIX_PROP_LIST(M, n) M(4, n) M(5, n) M(6, n) M(7, n) M(8, n) M(9, n) M(10, n) M(11, n)
+
+// p_f[] holds the Q16.16 interpolants; indices 2 and 3 are unused because depth
+// and 1/w live in pz and p3f. Colour properties need >>32 after the two Q16.16
+// scalings (fix16_col); texture coordinates need >>16 (fix16_mul) before the
+// sampler scales by the texture size.
+#define R_RASTERIZE_TRI_SEG(y_a, y_b, nprops, COMBINE, PLOT) \
+    register int y = y_a; \
+    register int y_end = y_b; \
+    register int x, x_end; \
+    register int idx; \
+    register float dx, w; \
+    int32_t p_f[nprops]; \
+    int32_t dp_f[nprops]; \
+    int32_t pz, dpz; \
+    float p3f; \
+    uint16_t uz; \
+    ESP_CENSUS_SEG_BEGIN(); \
+    FIX_PROP_LIST(FIX_DP, nprops) \
+    dpz = fix24_from_float(dp[2].x); \
+    /* draw triangle segment from y_a to y_b */ \
+    while (y < y_end) { \
+        /* do scissor clipping */ \
+        x = imax(r_clip.x0, (int) x_a); \
+        x_end = imin(r_clip.x1, (int) x_b); \
+        /* do X subpixel prestepping */ \
+        dx = 1.f - (x_a - x); \
+        FIX_PROP_LIST(FIX_PRESTEP, nprops) \
+        pz = fix24_from_float(p_a[2] + dx * dp[2].x); \
+        p3f = p_a[3] + dx * dp[3].x; \
+        idx = scr_width * (scr_height - y - 1) + x; \
+        ESP_STAT_FRAG((x_end > x) ? (x_end - x) : 0); \
+        ESP_CENSUS_FRAG((x_end > x) ? (x_end - x) : 0); \
+        /* draw scanline from current x_a to current x_b */ \
+        while (x++ < x_end) { \
+            uz = u16clamp((int) (((int64_t) pz * 65535) >> 24) + (int) z_offset); \
+            if (!z_test || uz <= z_buffer[idx]) { \
+                ESP_STAT_PASS(); \
+                ESP_CENSUS_PASS(); \
+                w = recip_approx(p3f); /* un-perspective factor for the props */ \
+                PLOT(idx, uz, COMBINE((int32_t) (w * 65536.f), p_f + 4)); \
+            } \
+            FIX_PROP_LIST(FIX_STEP, nprops) \
+            pz += dpz; \
+            p3f += dp[3].x; \
+            ++idx; \
+        } \
+        /* advance scanline start and end and prop starts */ \
+        x_a += dxdy_a; \
+        x_b += dxdy_b; \
+        for (i = 2; i < nprops; ++i) p_a[i] += dpdy_a[i]; \
+        ++y; \
+    }
+#endif /* ESP_SOFT_FIXED */
+
 #define R_RASTERIZE(tri, nprops, COMBINE, PLOT) \
     const float *v0 = (float *)tri.v0; \
     const float *v1 = (float *)tri.v1; \
@@ -774,6 +1059,7 @@ static uint8_t census_sample1 = 11;
     float dpdy_a[nprops]; /* vertex prop increments along left edge */ \
     float p_a[nprops]; /* vertex leftmost points */ \
     float p[nprops]; /* current vertex prop values */ \
+    (void) p; /* unused by the fixed-point segment macro, harmless otherwise */ \
     Vector2 dp[nprops]; /* X and Y increments for vertex props */ \
     register int i; \
     /* we'll interpolate z/w (p[2]), 1/w (p[3]) and the other properties (also divided by w) */ \

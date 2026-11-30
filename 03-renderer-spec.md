@@ -227,6 +227,15 @@ the loop above already does by testing z first.
 
 ## 5. Fixed point — the specifics
 
+> **Measured 2026-11-30 and not adopted.** This Q16.16 design was built in
+> `gfx_soft.c` (`-DESP_SOFT_FIXED`) and is **23 % slower** than the float loop
+> on the S3: 209.8 ms vs 169.9 ms at 320×240/BOB, 228 vs 185 cycles/fragment.
+> The S3 FPU does `mul.s`/`add.s`/`trunc.s` in one cycle each, while a Q16.16
+> multiply is `mull`+`mulsh`+`ssai`+`src`, and the hot loop has no float
+> compares to remove. The section below is kept as the design for a target
+> without an FPU (or with a slow one); `bench/RESULTS.md`, 2026-11-30, has the
+> measurements and `00-decisions.md` D4 the revised decision.
+
 ### 5.1 Conversion
 
 ```c
