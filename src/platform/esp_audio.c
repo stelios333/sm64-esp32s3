@@ -47,6 +47,10 @@
 #ifndef ESP_AUDIO_VOLUME_SHIFT
 #define ESP_AUDIO_VOLUME_SHIFT 3              // 1/8 = -18 dB
 #endif
+// Runtime range: 1/1 (0) to 1/64 (6). The build-time shift is only the
+// initial value; the keyboard can move it after boot.
+#define ESP_AUDIO_VOLUME_MIN_SHIFT 0
+#define ESP_AUDIO_VOLUME_MAX_SHIFT 6
 
 #ifndef ESP_AUDIO_TASK_PRIO
 #define ESP_AUDIO_TASK_PRIO 3                 // above the display push (2)
@@ -65,16 +69,44 @@ static uint32_t s_dropped;   // bytes discarded because the ring was full
 static SemaphoreHandle_t s_lock;
 static SemaphoreHandle_t s_signal;
 static bool s_started;
+static volatile int s_volume_shift = ESP_AUDIO_VOLUME_SHIFT;
 
 // Copy interleaved s16 samples with the software volume applied. `n` is a
 // multiple of 4 bytes (one stereo frame).
 static void ring_copy_in(uint8_t *dst, const uint8_t *src, size_t n) {
     const int16_t *s = (const int16_t *) src;
     int16_t *d = (int16_t *) dst;
+    // Read once: a keypress in the middle of a block must not shift the first
+    // half by one amount and the second half by another.
+    const int shift = s_volume_shift;
     size_t samples = n / 2;
     for (size_t i = 0; i < samples; i++) {
-        d[i] = (int16_t) (s[i] >> ESP_AUDIO_VOLUME_SHIFT);
+        d[i] = (int16_t) (s[i] >> shift);
     }
+}
+
+static void volume_set(int shift) {
+    if (shift < ESP_AUDIO_VOLUME_MIN_SHIFT) {
+        shift = ESP_AUDIO_VOLUME_MIN_SHIFT;
+    } else if (shift > ESP_AUDIO_VOLUME_MAX_SHIFT) {
+        shift = ESP_AUDIO_VOLUME_MAX_SHIFT;
+    }
+    if (shift != s_volume_shift) {
+        s_volume_shift = shift;
+        ESP_LOG("[audio] volume 1/%u\n", (unsigned) (1u << shift));
+    }
+}
+
+void esp_audio_volume_up(void) {
+    volume_set(s_volume_shift - 1);   // smaller shift = louder
+}
+
+void esp_audio_volume_down(void) {
+    volume_set(s_volume_shift + 1);
+}
+
+int esp_audio_volume_shift(void) {
+    return s_volume_shift;
 }
 
 // Append to the ring. Drops a partial block if it does not fit; the caller's
@@ -260,10 +292,15 @@ bool esp_audio_i2s_init(void) {
         return false;
     }
 
+    if (s_volume_shift < ESP_AUDIO_VOLUME_MIN_SHIFT) {
+        s_volume_shift = ESP_AUDIO_VOLUME_MIN_SHIFT;
+    } else if (s_volume_shift > ESP_AUDIO_VOLUME_MAX_SHIFT) {
+        s_volume_shift = ESP_AUDIO_VOLUME_MAX_SHIFT;
+    }
     s_started = true;
     ESP_LOG("[audio] MAX98357A up: 32 kHz stereo, ring %u KB, volume 1/%u\n",
             (unsigned) (ESP_AUDIO_RING_BYTES / 1024),
-            (unsigned) (1u << ESP_AUDIO_VOLUME_SHIFT));
+            (unsigned) (1u << s_volume_shift));
     return true;
 }
 

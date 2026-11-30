@@ -720,6 +720,14 @@ PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_VOLUME_SHIFT=2" pio run -e tdeck-soft-160x2
 PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_NO_REVERB" pio run -e tdeck-soft-160x2
 ```
 
+**Volume keys.** With `-DESP_AUDIO` the keyboard has runtime volume: `I` (the
+key printed `-`) is one step quieter, `O` (printed `+`) one step louder. Each
+press steps 1/2, 1/4, 1/8, ... 1/64; the boot value is 1/8
+(`-DESP_AUDIO_VOLUME_SHIFT`). They are edge-triggered in `esp_input_read()`,
+so holding one is one step, and every change logs `[audio] volume 1/N`. The
+boot log also prints `[input] i -> volume down (-)` / `o -> volume up (+)`;
+`(KEY NOT FOUND)` there means the keymap and this keyboard disagree.
+
 `-UESP_AUDIO` really does remove the code: check with
 `xtensa-esp32s3-elf-nm firmware.elf | grep audio_i2s` (no symbols). The env
 keeps the 2.35 MB flash copy only when the flag survives, so the silent build is

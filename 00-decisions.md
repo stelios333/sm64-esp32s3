@@ -417,7 +417,9 @@ This is the experimental first sound build, enabled only on
   is PSRAM contention (the 2.37 MB sound data and 201 KB audio heap share the
   bus with the framebuffer). Reverb costs 10 ms of synthesis but 0 ms of frame
   there, so it stays on; `-DESP_AUDIO_NO_REVERB` is available.
-- **Volume:** software shift, 1/8 (-18 dB). The amp gain is resistor-set.
+- **Volume:** software shift, boot value 1/8 (-18 dB), adjustable at runtime
+  from the keyboard (`I` = quieter, `O` = louder, one step per press); the amp
+  gain is resistor-set.
 - **Sound data:** the arrays are patched in place, so they are writable PSRAM;
   a byte-identical flash copy (`.incbin`) is copied in at boot (2,371 KB,
   224 ms). The generated headers must be `--bitwidth 32` for this target.

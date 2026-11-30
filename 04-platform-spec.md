@@ -207,12 +207,19 @@ is built around four discrete C-button presses.
 | L | `Q` | camera centre / R mode |
 | R | `E` | rarely used by SM64 |
 | C up/down/left/right | trackball up/down/left/right | 6 frames of hold per pulse |
+| volume down/up | `I` / `O` | keys printed `-` / `+`; audio build only |
 
 The table lives in `s_bindings[]` in `src/platform/esp_input.c` — there is no
 config file yet, so that array *is* the keymap. It is resolved to matrix bit
 positions once at init, and printed at boot, so a key that is not on the
 keyboard shows up as `(KEY NOT FOUND - THIS BINDING IS DEAD)` instead of
 silently doing nothing.
+
+The volume keys are not N64 buttons: they are edge-triggered actions in
+`esp_input_read()` (`s_actions[]`) that call `esp_audio_volume_down/up()`.
+Tap `I` to go one step quieter, `O` to go one step louder; the steps are
+1/2, 1/4, 1/8, ... 1/64 and the boot value is 1/8. They exist only when
+`-DESP_AUDIO` is compiled in.
 
 Deliberately unmapped: the symbol/ALT/Shift keys, and the trackball *click*.
 The keyboard's `main_hud_lut` text entry and the SFX/backlight keys are

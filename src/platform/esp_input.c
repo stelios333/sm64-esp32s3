@@ -41,6 +41,9 @@
 
 #include "esp_input.h"
 #include "sm64_log.h"
+#ifdef ESP_AUDIO
+#include "esp_audio.h"
+#endif
 
 // esp_timer_get_time() is used from the trackball ISRs for debounce. It reads
 // a hardware counter, so it is safe there; but it must not be pulled in by a
@@ -296,6 +299,26 @@ static const struct key_binding s_bindings[] = {
 // Matrix bit for each binding, -1 if the key is not on this keyboard.
 static int8_t s_binding_bit[N_BINDINGS];
 
+#ifdef ESP_AUDIO
+// Non-game keys. These are actions, not N64 buttons: the key actions are
+// edge-triggered so a held key steps the volume once, not once per frame.
+// The T-Deck prints - and + on the symbol layer of these two keys.
+struct key_action {
+    const char *key;
+    void (*action)(void);
+    const char *what;
+};
+
+static const struct key_action s_actions[] = {
+    {"i", esp_audio_volume_down, "volume down (-)"},
+    {"o", esp_audio_volume_up, "volume up (+)"},
+};
+
+#define N_ACTIONS (sizeof(s_actions) / sizeof(s_actions[0]))
+static int8_t s_action_bit[N_ACTIONS] = {-1, -1};
+static uint32_t s_action_prev;
+#endif
+
 // --- main task --------------------------------------------------------------
 
 // Task period. A game frame here is 100-300 ms and the engine only samples the
@@ -381,6 +404,11 @@ bool esp_input_init(void) {
     for (size_t i = 0; i < N_BINDINGS; i++) {
         s_binding_bit[i] = (int8_t) key_index(s_bindings[i].key);
     }
+#ifdef ESP_AUDIO
+    for (size_t i = 0; i < N_ACTIONS; i++) {
+        s_action_bit[i] = (int8_t) key_index(s_actions[i].key);
+    }
+#endif
 
     // Peripheral power is already high from the display init, but this module
     // must work without the display, so it asserts it itself.
@@ -423,6 +451,12 @@ bool esp_input_init(void) {
         ESP_LOG("[input] %-8s -> %s%s\n", s_bindings[i].key, s_bindings[i].what,
                 s_binding_bit[i] < 0 ? "  (KEY NOT FOUND - THIS BINDING IS DEAD)" : "");
     }
+#ifdef ESP_AUDIO
+    for (size_t i = 0; i < N_ACTIONS; i++) {
+        ESP_LOG("[input] %-8s -> %s%s\n", s_actions[i].key, s_actions[i].what,
+                s_action_bit[i] < 0 ? "  (KEY NOT FOUND)" : "");
+    }
+#endif
     ESP_LOG("[input] C buttons <- trackball up/down/left/right, %d frames per pulse\n",
             C_HOLD_FRAMES);
 #ifdef ESP_INPUT_SELFTEST
@@ -484,6 +518,18 @@ void esp_input_read(uint16_t *buttons, int8_t *stick_x, int8_t *stick_y) {
     // that were pressed and released between two polls. The exchange is
     // atomic against the task's fetch_or.
     const uint32_t keys = __atomic_exchange_n(&s_accum_mask, 0, __ATOMIC_SEQ_CST);
+
+#ifdef ESP_AUDIO
+    // A press edge is one step. keys is the accumulated mask since the last
+    // frame, so a tap that started and ended between polls is still seen once.
+    const uint32_t presses = keys & ~s_action_prev;
+    s_action_prev = keys;
+    for (size_t i = 0; i < N_ACTIONS; i++) {
+        if (s_action_bit[i] >= 0 && (presses & (1u << s_action_bit[i])) != 0) {
+            s_actions[i].action();
+        }
+    }
+#endif
 
     uint16_t b = 0;
     int8_t sx = 0;

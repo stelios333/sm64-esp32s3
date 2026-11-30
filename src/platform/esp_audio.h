@@ -30,6 +30,13 @@ uint32_t esp_audio_synth_us(void);
 uint32_t esp_audio_synth_blocks(void);
 uint32_t esp_audio_dropped_bytes(void);
 
+// Runtime volume, one step per call. The initial value is
+// ESP_AUDIO_VOLUME_SHIFT (default 3 = 1/8); the keys only change it after boot.
+// Up = one step louder (shift - 1), down = one step quieter (shift + 1).
+void esp_audio_volume_up(void);
+void esp_audio_volume_down(void);
+int esp_audio_volume_shift(void);
+
 #endif /* ESP_AUDIO */
 
 #endif /* ESP_AUDIO_H */

@@ -95,10 +95,13 @@ priority 4, the display push 2.
 
 ### Volume
 
-Samples are shifted right by `ESP_AUDIO_VOLUME_SHIFT` (default 3 = 1/8 =
--18 dB); this was quiet on the board. Override at build time, e.g.
-`-DESP_AUDIO_VOLUME_SHIFT=2` for 1/4 or `=4` for 1/16. The amp's own gain is
-set by the SD_MODE resistor, not software.
+Samples are shifted right by the runtime volume shift, which starts at
+`ESP_AUDIO_VOLUME_SHIFT` (default 3 = 1/8 = -18 dB); this was quiet on the
+board. The keyboard changes it after boot: `I` (printed `-`) one step
+quieter, `O` (printed `+`) one step louder, 1/2 ... 1/64, one step per press.
+Override the boot value at build time with `-DESP_AUDIO_VOLUME_SHIFT=2` (1/4)
+or `=4` (1/16). The amp's own gain is set by the SD_MODE resistor, not
+software.
 
 ### Reproducing the A/B
 
