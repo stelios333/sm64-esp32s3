@@ -759,3 +759,51 @@ Similarly, if the near-plane clip path (R4) is eating > 25 % of frame time, stop
 optimising it and **design the clipped-geometry path properly** — it is a core
 feature of the renderer, not an edge case, because SM64's camera is always
 inside something.
+
+---
+
+### 5.af Bootloops: decode the panic first, then check the PSRAM claim
+
+A bootloop looks like a game problem but is almost always decided before the
+first frame. The useful sequence is:
+
+```
+# capture a few boots without touching the board
+python3 - <<'PY'   # DTR/RTS pulse, read 20-30 s, print the panic block
+...
+PY
+```
+
+1. **Decode every backtrace address against the exact image on the board.**
+   `pio run` leaves the ELF in `.pio/build/<env>/firmware.elf`; the panic's
+   `ELF file SHA256` prefix must match `sha256sum` of that file or the symbol
+   names are fiction.
+
+   ```
+   ~/.platformio/packages/toolchain-xtensa-esp-elf/bin/xtensa-esp32s3-elf-addr2line \
+       -pfiaC -e .pio/build/tdeck-soft-160x2/firmware.elf 0x420a09aa ...
+   ```
+
+2. **Read the arguments, not just the function name.** `StoreProhibited` with
+   `EXCVADDR: 0x00000000` inside `memcpy`/`memset` means a NULL destination;
+   the other register arguments give the size. On 2026-11-30 the size was
+   `0x2aab0`, which inverted exactly to `seqCount = 0x5555` and identified the
+   bootloader's PSRAM test pattern as the input (`bench/RESULTS.md`).
+
+3. **Check the first PSRAM line of every boot.** `sm64_psram_init()` prints
+   `[psram] .psram_bss N KB claimed and zeroed` or a `claim FAILED` line with
+   both pointer ranges. If it says FAILED, the engine is running on whatever
+   PSRAM held: that is the bug, and no amount of renderer debugging will help.
+   The cause is always an allocation that happened before the claim (the 160×2
+   display staging buffers were the first), because TLSF hands out the heap's
+   lowest block, which is `.psram_bss`.
+
+4. To prove what the engine actually reads, add a temporary probe (that is what
+   `esp_psram_probe()` did) printing the first words of the suspect array after
+   the zero-fill and again before the consumer. Identical garbage at both
+   points means the zero-fill did not run, not that something overwrote it.
+
+The standing free-run gate (§5.ac) catches this class: any build that boots but
+has uninitialised statics tends to survive for a while and then die at a random
+consumer. Run `-e tdeck-soft-run` past frame ~900 after touching `setup()`
+ordering, `esp_memory.c`, or the display staging path.

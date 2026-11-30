@@ -37,6 +37,7 @@
 
 #include "macros.h"
 #include "config.h"
+#include "sm64_log.h"
 #include "buffers/buffers.h"
 #include "buffers/framebuffers.h"
 #include "buffers/gfx_output_buffer.h"
@@ -130,13 +131,24 @@ bool sm64_psram_init(void) {
                     (u8 *) claimed + len + 0x2000 >= __psram_bss_end;
 
     if (claimed != NULL && !contains) {
-        // The heap owns part of our data; zeroing now would corrupt it. Leave
-        // it alone and report the failure instead of crashing later.
+        // The heap owns part of our data; zeroing now would corrupt it. This
+        // must never happen: sm64_psram_init() is called before any PSRAM
+        // allocation in setup(). If it does, the engine runs on whatever the
+        // PSRAM happens to contain, so make the failure impossible to miss.
+        ESP_LOG("[psram] claim FAILED: got %p, need %p..%p (heap already owns "
+                "part of .psram_bss)\n",
+                claimed, (void *) __psram_bss_start, (void *) __psram_bss_end);
         return false;
+    }
+    if (claimed == NULL) {
+        ESP_LOG("[psram] claim FAILED: no %u KB contiguous PSRAM; zeroing anyway\n",
+                (unsigned) (len / 1024));
     }
 
     memset(__psram_bss_start, 0, len);
     sPsramClaimed = contains;
+    ESP_LOG("[psram] .psram_bss %u KB %s\n", (unsigned) (len / 1024),
+            contains ? "claimed and zeroed" : "NOT claimed");
     return true;
 }
 

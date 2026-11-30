@@ -455,6 +455,80 @@ blockiness. Do not use this readback as a pixel check in any build.
 
 ---
 
+## 2026-11-30  Bootloop in the 160×2 build: PSRAM claimed too late
+
+Symptom: after playing Bob-omb Battlefield through the first star, the T-Deck
+rebooted into a bootloop. Every boot died in the same place, before the first
+frame:
+
+```
+[psram] pre-zero claimed=0  music=0x3cacca00 55555545 55551555 55555555 55145455
+[psram] post-zero claimed=0 (identical)
+[save] file A flags=0000000f exists=1 stars-free=intro skipped
+Guru Meditation Error: Core 1 panic'ed (StoreProhibited). EXCVADDR: 0x00000000
+Backtrace: 0x40056f5d memset/memcpy(ROM)
+           0x420a0e09 osPiStartDma       esp_ultra_shims.c:32
+           0x42008bcb audio_dma_copy_immediate  audio/load.c:114 (inlined)
+           0x420a09aa audio_init          audio/load.c:1037
+```
+
+That line is `gSeqFileHeader = soundAlloc(&gAudioInitPool, size);` followed by
+`audio_dma_copy_immediate(data, gSeqFileHeader, size)` with `gSeqFileHeader ==
+NULL` and `size == 0x2aab0` (174,768 bytes, the `A4` in the register dump).
+The size is the tell: `size = ALIGN16(seqCount * 8 + 4)`, so
+`seqCount = 0x5555` — exactly the bootloader's PSRAM test pattern, not a
+sequence count.
+
+### Cause
+
+`sm64_psram_init()` was called from the top of `sm64_main()`, but `setup()`
+allocates PSRAM *before* that:
+
+- `esp_display_init()` — always 2×150 KB staging buffers in a scaled build
+  (`tdeck-soft-160x2`), because `ESP_DISPLAY_SCALE > 1` forces the staging path;
+- `bench_memory()` — 600 KB for the memory benchmark.
+
+TLSF hands out the lowest free block first, which is the base of the PSRAM
+heap, i.e. inside `.psram_bss`. The claim in `sm64_psram_init()` then cannot
+cover the region (`claimed != NULL && !contains`), so it returns **without the
+zero-fill**. `.psram_bss` is `NOLOAD`, so nothing else initialises it either,
+and the engine starts on whatever PSRAM held — here the ROM's 0x55 test
+pattern. `audio_init()` read `seqCount = 0x5555`, asked the 181 KB audio heap
+for 174 KB (already partly used by the AI buffers), got NULL, and DMA'd into
+it.
+
+Why only the 160×2 build: the 320×240, 240×180 and 160×120 envs push the
+framebuffer directly (`DISPLAY_DIRECT_PUSH=1`) and allocate no staging memory,
+so the claim ran first and the failure stayed latent. 160×2 is the first build
+that needs PSRAM before `sm64_main()`. It had been running for 1,020 frames
+because the uninitialised region happened to read as zeros; a power cycle left
+it holding the ROM test pattern, which is deterministic from then on. The star
+was a coincidence — the save blob is unrelated to any of this.
+
+### Fix and verification
+
+- `sm64_psram_init()` now runs at the top of `setup()`, before display init and
+  `bench_memory()`. It stays idempotent, so the call in `sm64_main()` is a
+  no-op.
+- A failed claim is no longer silent: it prints the pointer range it got and
+  the range it needed. Success prints one line per boot,
+  `[psram] .psram_bss 3786 KB claimed and zeroed`.
+- Measured after the fix: `claimed=1`, `gMusicData` reads zero before and after
+  `audio_init()`, **1,680 frames free-running at 83.8 ms/frame, no reset**, and
+  the NVS save was still loaded (`file A flags=0000000f exists=1`).
+
+### Second, separate bug found on the way
+
+The sound blobs in `src/platform/esp_sound_data.c` are declared in
+`.psram_bss.sound`, which the linker fragment matches with `.psram_bss.*` — so
+they are **not** flash-resident as that file claims, they are `NOLOAD` BSS that
+the zero-fill wipes. `audio_init()` therefore reads zeros (with `audio_null`
+this has been inaudible). Moving them to real flash rodata is not free: +2.4 MB
+would push the 10.36 MB image past the 12 MB app partition. It is documented as
+a known gap, not changed here.
+
+---
+
 ## 2026-11-29  Input: keyboard + trackball, and what polling costs
 
 Not a renderer change, but it is measured the same way and it spends frame

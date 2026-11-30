@@ -383,6 +383,17 @@ void setup() {
 #else
     ESP_LOG("\n[sm64] ESP32-S3 phase 1 (dummy platform layer)\n");
 #endif
+    // Claim and zero .psram_bss before anything else allocates PSRAM. This has
+    // to be here, not inside sm64_main(): the display init below allocates its
+    // staging buffers from the PSRAM heap (always, in a scaled build such as
+    // tdeck-soft-160x2), and bench_memory() allocates 600 KB. TLSF hands out
+    // the lowest free block first, which is inside .psram_bss, so an earlier
+    // allocation makes sm64_psram_init() refuse to zero the region. The engine
+    // then starts on uninitialised PSRAM: in the 160x2 build that surfaced as
+    // a bootloop, because audio_init() read a sequence count of 0x5555 (the
+    // bootloader's PSRAM test pattern) and DMA'd 174 KB to a NULL pointer.
+    // See bench/RESULTS.md, 2026-11-30.
+    sm64_psram_init();
     print_memory("boot");
 
 #ifdef ENABLE_DISPLAY

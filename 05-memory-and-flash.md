@@ -330,6 +330,18 @@ The fix in `src/platform/esp_memory.c` is claim-then-zero:
    verifies containment and refuses to zero on mismatch.
 3. Only then does it `memset` the region.
 
+**Order is part of the contract: the claim must be the first PSRAM allocation.**
+`sm64_psram_init()` is therefore called at the top of `setup()`, before
+`esp_display_init()` and `bench_memory()`. Measured the hard way (2026-11-30):
+in the 160×2 build the display's 2×150 KB staging buffers were allocated before
+the claim, landed at the heap base inside `.psram_bss`, made containment fail,
+and skipped the zero-fill. The engine then ran on the ROM's PSRAM test pattern,
+which surfaced as a bootloop in `audio_init()` (`seqCount = 0x5555`, a 174 KB
+DMA to NULL). The 320×240 builds never allocated PSRAM that early, so the bug
+was invisible there. A failed claim now logs the pointer range it got and the
+one it needed; success logs `[psram] .psram_bss N KB claimed and zeroed`.
+`bench/RESULTS.md`, 2026-11-30.
+
 Measured after the claim: 4,715 KB PSRAM heap free (largest block 4,607 KB),
 and `heap_caps_get_info(MALLOC_CAP_SPIRAM)` is safe again. This is generic: when
 assets move to their own partition (§3.2) the rodata reservation shrinks, the
