@@ -443,6 +443,61 @@ synchronous path).
 
 ---
 
+## D18 — Audio overload policy: cap polyphony, and never starve IDLE0
+
+**Decided (2026-12-01): clamp `maxSimultaneousNotes` to 10 in every audio
+preset before `audio_init()`, and yield one tick after 20 ms of synthesis in
+the audio task.**
+
+The free-running title screen crashed every ~25 s with a task-watchdog abort
+(`bench/RESULTS.md`, 2026-12-01). It was not memory corruption: the core dump
+shows the synthesis task in a normal ADPCM frame, and both IDLE0 and the
+monitor task were healthy. The title theme layers voices in to 15-16; a
+544-sample block costs about **2.3 ms fixed + 1.0 ms per voice**, while the
+block is 17.0 ms of audio, so the stock 16-voice preset crosses real time at
+~14-15 voices. Past that the ring can never refill, the top-up loop runs its
+16-block maximum forever, the 400 ms target cap is reached, the frame follows
+synthesised audio time, IDLE0 never runs, and the watchdog aborts.
+
+- **Why cap instead of tuning the ring:** the ring target is only a cushion.
+  If production is below consumption, no target can help; the work per second
+  has to come down. Polyphony is the cheapest, most predictable lever (cost is
+  linear in voices), and the presets are already writable globals. The cap is
+  applied before `audio_reset_session()` because that also sizes the note
+  pools and `gMaxAudioCmds`.
+- **Why the yield:** it is the safety net. It costs at most 5 % (1 ms per
+  20 ms at the 1 kHz tick) and guarantees IDLE0 can feed the 5 s watchdog, so
+  any future overload becomes a slow frame instead of a panic. The synthesis
+  task is priority 4 on core 0; without a block it can own the core for as
+  long as the mixer takes.
+- **Default 10:** 0.62-0.72x real time, ~30 % headroom for PSRAM contention.
+  12 is the documented step up (0.82x) via `-DESP_AUDIO_MAX_NOTES=12`, for
+  builds that want the extra voices more than the margin.
+
+**Measured after:** title screen free-run for 100 s, one boot, zero watchdog
+resets, frame 78-138 ms (~10.5 fps), synth 56 ms/frame (flat), join ~6 ms,
+notes <=10, 0 dropped bytes. The 30-frame build is unchanged (36.1 ms engine,
+16.2 ms raster, checksum `08e53f8f`).
+
+**Alternatives rejected:**
+- **Smaller/larger ring target** — does not change the production rate.
+- **`-DESP_AUDIO_NO_REVERB` alone** — ~13 % of a block; 15-16 voices still
+  cross real time at ~0.9x, and the title raster is too short for reverb to be
+  free there.
+- **22 050 Hz output** — would cut ~30 %, but the engine's buffer parameters,
+  resampler and the platform's block size all have to agree; a larger change
+  than this fix, and still not enough for 16 voices with reverb.
+- **Letting the join time out and carrying on** — game logic would race the
+  sequence-player state that `create_next_audio_buffer()` reads.
+- **Dropping the audio task's priority below IDLE0** — at the same priority
+  IDLE0 and the synthesiser would time-slice 50/50, doubling synthesis time.
+
+**Would change if:** the mixer gets cheaper (esp-dsp, a lower output rate, a
+faster sample path), in which case the cap can go back up and the yield
+threshold can be relaxed.
+
+---
+
 ## Open questions I could not answer offline
 
 1. **Does an ESP32-S3 SM64 port already exist?** A forum post claims an

@@ -39,8 +39,11 @@
 #include "gfx/gfx_window_manager_api.h"
 #include "audio/audio_api.h"
 #include "audio/audio_null.h"
-#ifdef ESP_AUDIO_NO_REVERB
+#if defined(ESP_AUDIO_NO_REVERB) || defined(ESP_AUDIO)
 #include "audio/data.h"
+#endif
+#ifdef ESP_AUDIO
+#include "audio/load.h"
 #endif
 
 #include "esp_platform.h"
@@ -153,6 +156,12 @@ static void audio_produce_blocks(u32 num_audio_samples) {
 // frame. When the raster is shorter than the synthesis (possible at 160x120),
 // the join waits for the difference - still no worse than doing it inline.
 #define ESP_AUDIO_MAX_BLOCKS 16
+// Voices the mixer can carry and still stay faster than real time: a block is
+// 17 ms of audio and costs ~2.3 ms + ~1.0 ms per voice, so 10 is ~0.7x and 12
+// is ~0.82x. See bench/RESULTS.md 2026-12-01 and D18.
+#ifndef ESP_AUDIO_MAX_NOTES
+#define ESP_AUDIO_MAX_NOTES 10
+#endif
 // create_next_audio_buffer() writes num_samples * 2 s16 = one stereo block.
 #define ESP_AUDIO_BLOCK_BYTES (SAMPLES_HIGH * 2 * (int) sizeof(s16))
 // Keep at least one frame plus this much audio queued. The ring is 512 ms, so
@@ -173,7 +182,39 @@ static volatile uint32_t sKickUs;
 static volatile uint32_t sStartLatencyUs;
 static volatile uint32_t sEndLatencyUs;
 static volatile int sSynthCore = -1;
+static volatile uint32_t sLastKickUs;
+static volatile uint32_t sMaxKickUs;
+static volatile uint32_t sLastKickBlocks;
+static volatile uint32_t sSlowKicks;
 static s16 sAudioSynthBuf[SAMPLES_HIGH * 2] AUDIO_SCRATCH;
+
+// How many note slots are in use. A number that climbs over time means notes
+// are leaking, which makes every synthesis block more expensive.
+int esp_audio_note_count(void) {
+    int n = 0;
+    for (int i = 0; i < gMaxSimultaneousNotes; i++) {
+        if (gNotes[i].enabled) {
+            n++;
+        }
+    }
+    return n;
+}
+
+uint32_t esp_audio_last_kick_us(void) {
+    return sLastKickUs;
+}
+
+uint32_t esp_audio_max_kick_us(void) {
+    return sMaxKickUs;
+}
+
+uint32_t esp_audio_last_kick_blocks(void) {
+    return sLastKickBlocks;
+}
+
+uint32_t esp_audio_slow_kicks(void) {
+    return sSlowKicks;
+}
 
 uint32_t esp_audio_synth_us(void) {
     return sAudioSynthUs;
@@ -210,14 +251,37 @@ static void audio_synth_task(void *) {
         sStartLatencyUs += (uint32_t) esp_timer_get_time() - sKickUs;
         const int target = (int) sAudioTargetBytes;
         const int64_t t0 = esp_timer_get_time();
+        int64_t last_yield = t0;
         int blocks = 0;
         for (int i = 0; i < ESP_AUDIO_MAX_BLOCKS && audio_api->buffered() < target; i++) {
             create_next_audio_buffer(sAudioSynthBuf, SAMPLES_HIGH);
             audio_api->play((const uint8_t *) sAudioSynthBuf, ESP_AUDIO_BLOCK_BYTES);
             blocks++;
+            // A block is normally 5-20 ms. If the mixer ever runs long (more
+            // voices than the core can carry), this task would otherwise hold
+            // core 0 without a break and trip the task watchdog on IDLE0.
+            // One tick every 20 ms is <5% and keeps the idle task alive.
+            if (esp_timer_get_time() - last_yield >= 20000) {
+                vTaskDelay(1);
+                last_yield = esp_timer_get_time();
+            }
         }
-        sAudioSynthUs += (uint32_t) (esp_timer_get_time() - t0);
+        const uint32_t kick_us = (uint32_t) (esp_timer_get_time() - t0);
+        sAudioSynthUs += kick_us;
         sAudioSynthBlocks += (uint32_t) blocks;
+        sLastKickUs = kick_us;
+        sLastKickBlocks = (uint32_t) blocks;
+        if (kick_us > sMaxKickUs) {
+            sMaxKickUs = kick_us;
+        }
+        if (kick_us > 250000) {
+            sSlowKicks++;
+            ESP_LOG("[audio] SLOW kick %u us, %d blocks, target %d, buffered %d, "
+                    "notes %d/%d, upd %d\n",
+                    (unsigned) kick_us, blocks, target,
+                    audio_api->buffered(), esp_audio_note_count(),
+                    gMaxSimultaneousNotes, gAudioUpdatesPerFrame);
+        }
         sEndLatencyUs += (uint32_t) esp_timer_get_time() - sKickUs;
         xSemaphoreGive(sAudioDone);
     }
@@ -340,9 +404,9 @@ void sm64_main(void) {
         sAudioKick = xSemaphoreCreateBinary();
         sAudioDone = xSemaphoreCreateBinary();
         audio_api = &audio_i2s;
-        if (sAudioKick != NULL && sAudioDone != NULL &&
-            xTaskCreatePinnedToCore(audio_synth_task, "audio_synth", 6144, NULL, 4,
-                                    NULL, 0) == pdPASS) {
+        if (sAudioKick != NULL && sAudioDone != NULL
+            && xTaskCreatePinnedToCore(audio_synth_task, "audio_synth", 6144, NULL, 4,
+                                       NULL, 0) == pdPASS) {
             sAudioAsync = true;
         } else {
             ESP_LOG("[audio] synth task failed; staying silent\n");
@@ -363,6 +427,21 @@ void sm64_main(void) {
     for (int i = 0; i < 18; i++) {
         gAudioSessionPresets[i].reverbWindowSize = 0;
     }
+#endif
+
+#ifdef ESP_AUDIO
+    // Synthesis on this core costs about 1 ms per voice per 544-sample block.
+    // At 32 kHz a block is 17 ms, so the stock 16-voice preset reaches real
+    // time at ~14 voices: past that the ring can never refill, every kick does
+    // the maximum work, and the frame collapses (bench/RESULTS.md 2026-12-01).
+    // Cap polyphony before audio_reset_session() sizes the note pools.
+    for (int i = 0; i < 18; i++) {
+        if (gAudioSessionPresets[i].frequency != 0
+            && gAudioSessionPresets[i].maxSimultaneousNotes > ESP_AUDIO_MAX_NOTES) {
+            gAudioSessionPresets[i].maxSimultaneousNotes = ESP_AUDIO_MAX_NOTES;
+        }
+    }
+    ESP_LOG("[audio] polyphony capped at %d voices\n", ESP_AUDIO_MAX_NOTES);
 #endif
 
     audio_init();

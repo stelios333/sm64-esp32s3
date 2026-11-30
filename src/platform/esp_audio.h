@@ -25,8 +25,15 @@ extern struct AudioAPI audio_i2s;
 
 // Instrumentation for the frame report: time spent in the synthesiser (it runs
 // on core 0, so this is wall time and may include preemption), blocks produced,
-// and bytes the ring had to drop.
+// bytes the ring had to drop, and the shape of the last kick (duration, blocks,
+// enabled voices). A long kick or a voice count at its cap means the mixer is
+// near real time, which is what the polyphony cap in esp_pc_main.c guards.
 uint32_t esp_audio_synth_us(void);
+uint32_t esp_audio_last_kick_us(void);
+uint32_t esp_audio_max_kick_us(void);
+uint32_t esp_audio_last_kick_blocks(void);
+uint32_t esp_audio_slow_kicks(void);
+int esp_audio_note_count(void);
 uint32_t esp_audio_synth_blocks(void);
 uint32_t esp_audio_dropped_bytes(void);
 

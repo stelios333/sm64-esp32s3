@@ -29,6 +29,11 @@ extern "C" uint32_t esp_audio_join_us(void);
 extern "C" uint32_t esp_audio_start_latency_us(void);
 extern "C" uint32_t esp_audio_end_latency_us(void);
 extern "C" int esp_audio_synth_core(void);
+extern "C" uint32_t esp_audio_last_kick_us(void);
+extern "C" uint32_t esp_audio_max_kick_us(void);
+extern "C" uint32_t esp_audio_last_kick_blocks(void);
+extern "C" uint32_t esp_audio_slow_kicks(void);
+extern "C" int esp_audio_note_count(void);
 #endif
 
 // How many frames to run before reporting. The intro level script runs the
@@ -290,6 +295,12 @@ void platform_frame_done(void) {
                 esp_audio_synth_core(),
                 (unsigned) (esp_audio_game_us() / sFrameNo),
                 (unsigned) (esp_audio_join_us() / sFrameNo));
+        ESP_LOG("[audio] last kick %u us, %u blocks, max %u us, slow %u, notes %d, dropped %u\n",
+                (unsigned) esp_audio_last_kick_us(),
+                (unsigned) esp_audio_last_kick_blocks(),
+                (unsigned) esp_audio_max_kick_us(),
+                (unsigned) esp_audio_slow_kicks(),
+                esp_audio_note_count(), (unsigned) esp_audio_dropped_bytes());
 #endif
 #else
         ESP_LOG("[sm64] frame %u us=%u\n", (unsigned) sFrameNo, (unsigned) frame_us);

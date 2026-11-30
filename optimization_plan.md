@@ -376,3 +376,16 @@ hidden under the raster, and the ~17 ms is PSRAM contention. Details:
 `bench/RESULTS.md` 2026-11-30 and `00-decisions.md` D17. This does not change
 the renderer ordering above; the framebuffer-traffic item is still the next
 renderer job.
+
+
+---
+
+# Status — title-screen audio crash fixed (2026-12-01)
+
+Free-running the title screen with the stock 16-voice audio preset aborted on
+the task watchdog every ~25 s: synthesis crossed real time at ~14 voices, the
+ring could not refill, and IDLE0 starved. Fixed by clamping the audio presets
+to 10 voices before `audio_init()` and yielding a tick every 20 ms of
+synthesis (D18). 100 s free-run now: one boot, zero watchdog resets, ~10.5 fps.
+The renderer ordering is untouched; framebuffer traffic is still the next
+renderer job. Details: `bench/RESULTS.md` 2026-12-01.

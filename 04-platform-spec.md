@@ -372,6 +372,10 @@ the full synthesis time (join 24.8 ms).
 `exec_display_list()` is called once per frame on this build. If the engine
 grows another call site, the kick/join placement has to be revisited.
 
+The synthesis task yields one tick after 20 ms of work. At the 1 kHz tick that
+costs at most 5 % and guarantees IDLE0 runs, so a mixer overload slows the
+frame instead of tripping the 5 s task watchdog (D18).
+
 ### 3.5 Sound data
 
 The runtime arrays must be **writable**: `patch_audio_bank()` and
@@ -389,14 +393,24 @@ engine 88 → ~105 ms, raster 50 → ~60 ms. The synthesis itself (43–46 ms) i
 hidden under the raster; the cost is PSRAM contention, because the 2.37 MB
 sound data and the 201 KB audio heap share the bus with the framebuffer.
 
+**The number that decides whether audio is stable:** a 544-sample block is
+17.0 ms of audio, and costs about **2.3 ms fixed + 1.0 ms per active voice**
+(title screen, measured). The stock preset's 16 voices therefore cross real
+time at ~14-15 voices; past that the ring can never refill and the frame
+follows synthesised audio time until the watchdog aborts. Polyphony is capped
+at **10** (0.62-0.72x) before `audio_init()`, and the task yields as above.
+Both are D18; the crash and the measurements are in `bench/RESULTS.md`
+2026-12-01.
+
 Levers, in measured order:
 1. **`-DESP_AUDIO_NO_REVERB`** — cuts synthesis from ~45 to ~35 ms by zeroing
    `reverbWindowSize` in all 18 presets. It did **not** change the 160×2 BOB
    frame (still hidden under the raster), but it helps when the raster is
-   short (title screen, 16 ms).
-2. **22 050 Hz output** — would cut synthesis ~30 %, but the engine's
-   parameters and the resampler have to agree; not tried.
-3. **Reduce the note polyphony cap** (`maxSimultaneousNotes`, currently 16).
+   short (title screen, 16 ms). About 13 % of a block.
+2. **`-DESP_AUDIO_MAX_NOTES=n`** — default 10; 12 is ~0.82x real time with
+   less margin. Voices above the cap are not played.
+3. **22 050 Hz output** — would cut synthesis ~30 %, but the engine's buffer
+   parameters, resampler and the platform block size have to agree; not tried.
 4. **`esp-dsp`** for the FIR/resample inner loops — the S3 FPU makes a float
    FIR a win.
 5. **Drop the SFX player**, keep music, as a last resort.

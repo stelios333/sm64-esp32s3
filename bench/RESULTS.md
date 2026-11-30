@@ -22,6 +22,104 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-01  Title-screen audio crash: synthesis past real time, polyphony capped
+
+The free-running title screen (`-DSM64_FREE_RUN`, audio on, stock 16-voice
+preset) rebooted every **~25 s** with a task-watchdog abort. It was not a
+memory fault:
+
+```
+E (25381) task_wdt: Task watchdog got triggered...
+E (25381) task_wdt:  - IDLE0 (CPU 0)
+E (25381) task_wdt: CPU 0: audio_synth
+Backtrace: clamp16 -> aEnvMixerImpl -> process_envelope -> synthesis_process_notes
+           -> synthesis_do_one_audio_update -> synthesis_execute
+           -> create_next_audio_buffer -> audio_synth_task
+```
+
+A core dump (the Arduino build has `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH`)
+confirms it: `audio_synth` was in a normal `aADPCMdecImpl` frame
+(`bufLen=136`), its stack was 1168/15200 bytes used, and IDLE0/`audio_mon`
+existed and were healthy. The abort is starvation, not corruption.
+
+### Why: 16 voices is past real time on this core
+
+The title theme layers voices in over the first ~20 s. As it does, the notes
+and the cost of a 544-sample block (17.0 ms of audio at 32 kHz) both climb:
+
+| title frame | voices | last kick | per block | x real time |
+|---|---|---|---|---|
+| 30-90 | 2 | 2 blocks, 8-9 ms | 4.4 ms | 0.26 |
+| 150 | 11 | 5 blocks, 77.9 ms | 15.6 ms | 0.92 |
+| 240 | 15 | 4 blocks, 61.2 ms | 15.3 ms | 0.90 |
+| 270 | 13 | 4 blocks, 72.6 ms | 18.2 ms | 1.07 |
+
+A block costs roughly **2.3 ms fixed + 1.0 ms per voice**, and a block *is*
+17.0 ms of audio, so **~14-15 voices is the real-time limit** and 16 (the
+stock `maxSimultaneousNotes`) is already over it. At the last report synth was
+34 ms/frame and still rising (8 ms at frame 90); the frame had already gone
+30 -> 96 ms and the raster 16 -> 38 ms.
+
+Once production is below consumption the ring can never refill, so the
+"top up to target" loop runs `ESP_AUDIO_MAX_BLOCKS` (16) every frame, the
+target hits its 400 ms cap, and the join makes the frame follow the synthesised
+audio time instead of the game. IDLE0 then never runs, and the 5 s task
+watchdog aborts. Each reboot repeats the same sequence.
+
+The emulator does **not** reproduce it (1500+ frames, ~8.7 ms synth): its
+PSRAM is as fast as SRAM, which is exactly why this file only accepts
+board numbers.
+
+### Fix: cap polyphony before `audio_init()`, and make a long kick yield
+
+- `gAudioSessionPresets[i].maxSimultaneousNotes` is clamped to
+  `ESP_AUDIO_MAX_NOTES` (default **10**) in `sm64_main()` before `audio_init()`,
+  so the note pools and `gMaxAudioCmds` are sized for the cap. At 10 voices a
+  block measures 10.5-12 ms = **0.62-0.72x real time**, leaving room for PSRAM
+  contention.
+- The synth loop now does `vTaskDelay(1)` after 20 ms of synthesis. At the
+  1 kHz tick that is <=5 % in the worst case and guarantees IDLE0 runs, so a
+  future overload degrades the frame instead of tripping the watchdog.
+
+Measured after, title screen free-running for **100 s**:
+
+| | before | after |
+|---|---|---|
+| boots | 6 in 2 min (WDT every ~25 s) | 1 |
+| watchdog resets | every ~25 s | 0 |
+| voices | up to 16 | <=10 (13 at the last pre-fix report) |
+| synth/frame | 8.5 -> 38 ms and rising | 56 ms (0.62x), flat |
+| join | 0.1-0.5 ms until the spiral | ~6 ms |
+| frame | 90 -> >400 ms | 78-138 ms |
+| fps | collapsing | ~10.5 |
+
+30-frame title build is unchanged: engine **36.1 ms**, raster **16.2 ms**,
+synth 10.4 ms (2 blocks), join 10 us, **26.7 fps**, checksum `08e53f8f`.
+
+**Cost of the cap:** the title theme asks for up to 15-16 voices, so 5-6 are
+dropped. That is the trade that keeps the frame and the watchdog sane at
+160x2; `-DESP_AUDIO_MAX_NOTES=12` is the documented step up (0.82x, less
+margin). Reducing the cost instead of the voices is the next lever
+(`04-platform-spec.md` section 3.6).
+
+### Reproducing
+
+```
+# crash: free-run title, stock polyphony
+PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN -DESP_AUDIO_MAX_NOTES=16" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+
+# fixed, and the cost trade
+PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN" pio run -e tdeck-soft-160x2 -t upload
+PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN -DESP_AUDIO_MAX_NOTES=12" pio run ...
+```
+
+Read `[audio] polyphony capped at N voices` at boot and the per-frame
+`notes n/N`, `last kick`, `max`, `slow` fields in the free-run report. `slow`
+counts kicks over 250 ms; it stays 0 in the title at 10 voices.
+
+---
+
 ## 2026-11-30  Experimental game sound: I2S/MAX98357A, synthesis overlapped with the raster
 
 First audio on the board. The T-Deck Plus's MAX98357A is on the I2S bus

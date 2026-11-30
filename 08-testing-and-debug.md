@@ -718,6 +718,9 @@ PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_VOLUME_SHIFT=2" pio run -e tdeck-soft-160x2
 
 # reverb off: synthesis ~45 -> ~35 ms (frame at 160x2 BOB is unchanged)
 PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_NO_REVERB" pio run -e tdeck-soft-160x2
+
+# more voices (default 10; 12 is ~0.82x real time, less margin)
+PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_MAX_NOTES=12" pio run -e tdeck-soft-160x2
 ```
 
 **Volume keys.** With `-DESP_AUDIO` the keyboard has runtime volume: `I` (the
@@ -754,6 +757,25 @@ For steady state, run free (`-DSM64_FREE_RUN`) and read the per-30-frame
 `[sm64] frame` / `[audio] avg` lines. The first window includes the level's
 bank load; use the second and later windows. Take timing runs with no keyboard
 input (a keypress starts a jump and changes the scene).
+
+**Overload, and the watchdog.** The synthesis task runs at priority 4 on
+core 0, above IDLE0, so it must not run flat out: the 5 s task watchdog aborts
+with `CPU 0: audio_synth` and `IDLE0 did not reset the watchdog`, even though
+the backtrace looks like ordinary mixer code. This is what a 16-voice title
+screen did every ~25 s. The boot line `[audio] polyphony capped at N voices`
+says which cap is compiled in (default 10, D18); the free-run report adds
+
+```
+[audio] last kick 82766 us, 8 blocks, max 151403 us, slow 0, notes 10, dropped 0
+```
+
+- `notes n/N` above N would mean the preset clamp did not run.
+- `slow` counts kicks over 250 ms; it should stay 0 at 10 voices. A stream of
+  `[audio] SLOW kick` lines means the scene needs more synthesis than this
+  core has, and the frame will stretch even though the watchdog is now safe.
+
+To reproduce the old crash deliberately, build with
+`-DSM64_FREE_RUN -DESP_AUDIO_MAX_NOTES=16` on the title screen.
 
 **The sound data is generated, and its bit width matters.** The blobs in
 `gen/sound/` were produced by the host build with `--bitwidth 64`. `ALSeqData`
