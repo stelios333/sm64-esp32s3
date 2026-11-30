@@ -392,6 +392,55 @@ new mechanism.
 
 ---
 
+## D17 — Audio output, and where the synthesis runs?
+
+**Decided (2026-11-30): MAX98357A over I2S at 32 kHz stereo; synthesis on a
+core-0 task kicked inside `exec_display_list()` and joined after `gfx_run()`;
+writable sound data in PSRAM, filled from a flash copy at boot.**
+
+This is the experimental first sound build, enabled only on
+`env:tdeck-soft-160x2` (`-DESP_AUDIO`).
+
+- **Hardware:** the Plus board's MAX98357A is on `BCLK`=GPIO7, `WS`=GPIO5,
+  `DOUT`=GPIO6, with the peripheral rail on GPIO10. `SimpleTone` in
+  `~/docs/T-deck/examples/` is the reference.
+- **Why the synthesis task is not independent:** the US audio path reads
+  sequence-player state that `level_script_execute()` has just written, so it
+  must not overlap game logic. It *can* overlap the raster, and the raster is
+  inside `game_loop_one_iteration()`: `display_and_vsync()` calls
+  `exec_display_list()`, which calls `gfx_run()`. Kicking the task there and
+  joining after `gfx_run()` makes the join **6–13 µs**; the first version kicked
+  after `game_loop_one_iteration()`, which is *after* the raster, and paid the
+  full synthesis time (join 24.8 ms).
+- **Measured cost, 160×2 BOB:** silent 87–90 ms/frame; audio ~105 ms (+17 ms,
+  ~19 %). Synthesis is 43–46 ms and hidden under the 50–65 ms raster; the cost
+  is PSRAM contention (the 2.37 MB sound data and 201 KB audio heap share the
+  bus with the framebuffer). Reverb costs 10 ms of synthesis but 0 ms of frame
+  there, so it stays on; `-DESP_AUDIO_NO_REVERB` is available.
+- **Volume:** software shift, 1/8 (-18 dB). The amp gain is resistor-set.
+- **Sound data:** the arrays are patched in place, so they are writable PSRAM;
+  a byte-identical flash copy (`.incbin`) is copied in at boot (2,371 KB,
+  224 ms). The generated headers must be `--bitwidth 32` for this target.
+
+**Alternatives rejected:**
+- **Synthesise on core 0 during game logic** — races the sequence players.
+- **Keep the PC-port call after `game_loop_one_iteration()`** — that is after
+  the raster, so synthesis is serial; measured 24.8 ms join versus 7 µs.
+- **Put the sound blobs in flash** — `patch_audio_bank()` writes them; first
+  attempt faulted with `LoadProhibited` at the `gSoundDataRaw` address.
+- **Use the host's 64-bit sound data** — `ALSeqData` embeds a pointer; the
+  32-bit loader reads the 16-byte entries as 8-byte ones and computes a garbage
+  offset (`EXCVADDR 0xf9501eb1`). Regenerated with `--bitwidth 32`.
+- **A fixed ring target** — 100 ms underran once the frame was 114 ms; the
+  target is now previous frame + 20 ms, clamped to 60–400 ms.
+
+**Would change if:** the frame budget needs the last 17 ms back (then 22.05 kHz
+output, a lower polyphony cap, or `esp-dsp` — see `04-platform-spec.md` §3.6),
+or a non-US audio version is added (the kick/join placement assumes the US
+synchronous path).
+
+---
+
 ## Open questions I could not answer offline
 
 1. **Does an ESP32-S3 SM64 port already exist?** A forum post claims an
@@ -399,15 +448,13 @@ new mechanism.
    `sm64 esp32` and user `Vegueta1` has no public SM64 repo. **Unverified.**
    If it exists it is the single most valuable reference; worth another look
    before starting phase 3.
-2. **What drives the speaker on this T-Deck revision?** The documentation lists
-   an ES7210 (an ADC/microphone codec), not a DAC/amp. The `I2SPlay` example
-   works, so *something* is on `DOUT`. Verify physically in phase 5 — or
-   earlier, with the example, since it affects scope.
-3. **Actual `create_next_audio_buffer` cost on the S3.** Still unmeasured: the
-   engine's non-raster time is 26.4 ms/frame at 320×240 (measured, T-Deck), but
-   that figure includes display-list interpretation, vertex transform, the
-   DOS `gfx_pc.c` clipping and audio synthesis, and they have not been separated.
-   It is the largest unknown left in the frame budget.
+2. ~~What drives the speaker on this T-Deck revision?~~ **Resolved 2026-11-30:
+   a MAX98357A I2S amplifier** on BCLK=7/WS=5/DOUT=6. The Plus docs list only
+   the ES7210 microphone ADC; the amp is on the same bus. See D17.
+3. **Actual `create_next_audio_buffer` cost on the S3.** **Measured
+   2026-11-30:** 43–46 ms per 160×2 BOB frame when overlapped with the raster
+   (33–36 ms with reverb off); it was ~25 ms when run serially after the raster.
+   The overlap is worth ~12 ms/frame. See D17 and `bench/RESULTS.md`.
 4. **Whether `gfx_pc.c`'s near-plane clip path or the rasteriser's is the slow
    one.** Your DOS-port note about 95 ms/frame for a floor quad may be the
    *fan generation* in `gfx_pc.c` or the rasteriser's own clipping. Phase 3

@@ -1,0 +1,270 @@
+/*
+ * I2S output for the T-Deck Plus MAX98357A amplifier.
+ *
+ * Pinout from the LilyGo example and schematic (the same one
+ * ~/docs/T-deck/examples/SimpleTone uses):
+ *
+ *   BCLK = GPIO7   WS/LRCK = GPIO5   DOUT = GPIO6
+ *   peripheral rail enable = GPIO10 (must be high; the display driver already
+ *   raises it, but this path does not depend on the display being enabled)
+ *
+ * Why a ring and two tasks instead of i2s_channel_write() from the frame loop:
+ * the engine synthesises one frame of audio at a time, and i2s_channel_write()
+ * blocks until the DMA has room. Doing that on the frame thread would stretch a
+ * frame by up to the DMA buffer length. Here the synthesis task fills a PSRAM
+ * ring without blocking, and a second task on core 0 blocks in the I2S driver
+ * instead. The raster, display push and synthesis all overlap.
+ *
+ * Volume: the MAX98357A has a fixed +9 dB class-D gain, which is loud on this
+ * speaker. Samples are shifted right by ESP_AUDIO_VOLUME_SHIFT (default 3 =
+ * -18 dB) on the way into the ring. Raise it if it is still too loud; lower it
+ * if it is inaudible. This is the only volume control there is - the amp gain
+ * is set by the SD_MODE resistor on the board.
+ */
+
+#include "sdkconfig.h"
+
+#ifdef ESP_AUDIO
+
+#include <stdint.h>
+#include <string.h>
+
+#include <driver/gpio.h>
+#include <driver/i2s_std.h>
+#include <esp_heap_caps.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+
+#include "esp_audio.h"
+#include "sm64_log.h"
+
+#define ESP_AUDIO_SAMPLE_RATE   32000
+#define ESP_AUDIO_RING_BYTES    (64 * 1024)   // 512 ms at 32 kHz stereo s16
+#define ESP_AUDIO_CHUNK_BYTES   512           // 4 ms; feeder <-> driver unit
+#define ESP_AUDIO_TARGET_BYTES  12800         // ~100 ms of lead for the synth
+
+#ifndef ESP_AUDIO_VOLUME_SHIFT
+#define ESP_AUDIO_VOLUME_SHIFT 3              // 1/8 = -18 dB
+#endif
+
+#ifndef ESP_AUDIO_TASK_PRIO
+#define ESP_AUDIO_TASK_PRIO 3                 // above the display push (2)
+#endif
+
+#define ESP_AUDIO_BCLK_PIN GPIO_NUM_7
+#define ESP_AUDIO_WS_PIN   GPIO_NUM_5
+#define ESP_AUDIO_DOUT_PIN GPIO_NUM_6
+#define ESP_AUDIO_PWR_PIN  GPIO_NUM_10
+
+static i2s_chan_handle_t s_tx;
+static uint8_t *s_ring;
+static size_t s_head;        // next write position, bytes
+static size_t s_used;        // bytes queued
+static uint32_t s_dropped;   // bytes discarded because the ring was full
+static SemaphoreHandle_t s_lock;
+static SemaphoreHandle_t s_signal;
+static bool s_started;
+
+// Copy interleaved s16 samples with the software volume applied. `n` is a
+// multiple of 4 bytes (one stereo frame).
+static void ring_copy_in(uint8_t *dst, const uint8_t *src, size_t n) {
+    const int16_t *s = (const int16_t *) src;
+    int16_t *d = (int16_t *) dst;
+    size_t samples = n / 2;
+    for (size_t i = 0; i < samples; i++) {
+        d[i] = (int16_t) (s[i] >> ESP_AUDIO_VOLUME_SHIFT);
+    }
+}
+
+// Append to the ring. Drops a partial block if it does not fit; the caller's
+// synthesis loop is paced by buffered(), so this should stay rare.
+static void ring_put(const uint8_t *src, size_t n) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t space = ESP_AUDIO_RING_BYTES - s_used;
+    if (n > space) {
+        size_t drop = n - space;
+        drop &= ~(size_t) 3;
+        s_dropped += drop;
+        n = space & ~(size_t) 3;
+    }
+    if (n != 0) {
+        size_t first = ESP_AUDIO_RING_BYTES - s_head;
+        if (first > n) {
+            first = n;
+        }
+        ring_copy_in(s_ring + s_head, src, first);
+        if (n > first) {
+            ring_copy_in(s_ring, src + first, n - first);
+        }
+        s_head = (s_head + n) % ESP_AUDIO_RING_BYTES;
+        s_used += n;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+// Take up to `max` bytes. Always returns a multiple of 4.
+static size_t ring_take(uint8_t *dst, size_t max) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    size_t n = s_used < max ? s_used : max;
+    n &= ~(size_t) 3;
+    if (n != 0) {
+        size_t tail = (s_head + ESP_AUDIO_RING_BYTES - s_used) % ESP_AUDIO_RING_BYTES;
+        size_t first = ESP_AUDIO_RING_BYTES - tail;
+        if (first > n) {
+            first = n;
+        }
+        memcpy(dst, s_ring + tail, first);
+        if (n > first) {
+            memcpy(dst + first, s_ring, n - first);
+        }
+        s_used -= n;
+    }
+    xSemaphoreGive(s_lock);
+    return n;
+}
+
+static void audio_feed_task(void *) {
+    static uint8_t chunk[ESP_AUDIO_CHUNK_BYTES];
+    for (;;) {
+        xSemaphoreTake(s_signal, portMAX_DELAY);
+        for (;;) {
+            size_t n = ring_take(chunk, sizeof(chunk));
+            if (n == 0) {
+                break;
+            }
+            size_t done = 0;
+            while (done < n) {
+                size_t written = 0;
+                esp_err_t err = i2s_channel_write(s_tx, chunk + done, n - done,
+                                                  &written, 1000);
+                done += written;
+                if (err != ESP_OK && written == 0) {
+                    break;   // channel stopped; drop the rest of this chunk
+                }
+            }
+        }
+    }
+}
+
+// --- AudioAPI --------------------------------------------------------------
+
+static bool audio_i2s_init(void) {
+    return s_started;
+}
+
+static int audio_i2s_buffered(void) {
+    if (!s_started) {
+        return 0;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int used = (int) s_used;
+    xSemaphoreGive(s_lock);
+    return used;
+}
+
+static int audio_i2s_get_desired_buffered(void) {
+    return ESP_AUDIO_TARGET_BYTES;
+}
+
+uint32_t esp_audio_dropped_bytes(void) {
+    return s_dropped;
+}
+
+static void audio_i2s_play(const uint8_t *buf, size_t len) {
+    if (!s_started || len < 4) {
+        return;
+    }
+    ring_put(buf, len & ~(size_t) 3);
+    xSemaphoreGive(s_signal);
+}
+
+struct AudioAPI audio_i2s = {
+    audio_i2s_init,
+    audio_i2s_buffered,
+    audio_i2s_get_desired_buffered,
+    audio_i2s_play,
+};
+
+// --- Bring-up --------------------------------------------------------------
+
+bool esp_audio_i2s_init(void) {
+    if (s_started) {
+        return true;
+    }
+
+    // The MAX98357A sits on the switched peripheral rail. The display driver
+    // raises this too; doing it here keeps audio independent of it.
+    gpio_config_t pwr = {
+        .pin_bit_mask = 1ULL << ESP_AUDIO_PWR_PIN,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&pwr);
+    gpio_set_level(ESP_AUDIO_PWR_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(10));   // let the amp settle before the clock starts
+
+    s_ring = (uint8_t *) heap_caps_malloc(ESP_AUDIO_RING_BYTES, MALLOC_CAP_SPIRAM);
+    if (s_ring == NULL) {
+        ESP_LOG("[audio] no PSRAM for the %u KB ring; staying silent\n",
+                (unsigned) (ESP_AUDIO_RING_BYTES / 1024));
+        return false;
+    }
+    s_lock = xSemaphoreCreateMutex();
+    s_signal = xSemaphoreCreateBinary();
+    if (s_lock == NULL || s_signal == NULL) {
+        ESP_LOG("[audio] no semaphore; staying silent\n");
+        return false;
+    }
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.dma_desc_num = 8;
+    chan_cfg.dma_frame_num = 240;
+    chan_cfg.auto_clear_after_cb = true;   // send zeros on underrun, not stale audio
+    if (i2s_new_channel(&chan_cfg, &s_tx, NULL) != ESP_OK) {
+        ESP_LOG("[audio] i2s_new_channel failed; staying silent\n");
+        return false;
+    }
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(ESP_AUDIO_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
+                                                        I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = ESP_AUDIO_BCLK_PIN,
+            .ws = ESP_AUDIO_WS_PIN,
+            .dout = ESP_AUDIO_DOUT_PIN,
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        },
+    };
+    if (i2s_channel_init_std_mode(s_tx, &std_cfg) != ESP_OK) {
+        ESP_LOG("[audio] i2s_channel_init_std_mode failed; staying silent\n");
+        return false;
+    }
+    if (i2s_channel_enable(s_tx) != ESP_OK) {
+        ESP_LOG("[audio] i2s_channel_enable failed; staying silent\n");
+        return false;
+    }
+
+    if (xTaskCreatePinnedToCore(audio_feed_task, "audio_out", 2048, NULL,
+                                ESP_AUDIO_TASK_PRIO, NULL, 0) != pdPASS) {
+        ESP_LOG("[audio] audio_out task failed; staying silent\n");
+        return false;
+    }
+
+    s_started = true;
+    ESP_LOG("[audio] MAX98357A up: 32 kHz stereo, ring %u KB, volume 1/%u\n",
+            (unsigned) (ESP_AUDIO_RING_BYTES / 1024),
+            (unsigned) (1u << ESP_AUDIO_VOLUME_SHIFT));
+    return true;
+}
+
+#endif /* ESP_AUDIO */

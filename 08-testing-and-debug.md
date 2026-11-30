@@ -701,6 +701,81 @@ to the original statements when the flags are absent.
 
 ---
 
+### 5.ag Experimental audio: switches, A/B, and the sound-data trap
+
+Audio is on in `env:tdeck-soft-160x2` behind `-DESP_AUDIO`. It is the only env
+with it; every other env stays silent, so the renderer benchmarks are unchanged.
+
+```
+# the env default: audio on, 32 kHz stereo, software volume 1/8 (-18 dB)
+pio run -e tdeck-soft-160x2
+
+# silent A/B in the same tree (PLATFORMIO flags come after the env's)
+PLATFORMIO_BUILD_FLAGS="-UESP_AUDIO" pio run -e tdeck-soft-160x2
+
+# quieter / louder: 4 = 1/16, 2 = 1/4
+PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_VOLUME_SHIFT=2" pio run -e tdeck-soft-160x2
+
+# reverb off: synthesis ~45 -> ~35 ms (frame at 160x2 BOB is unchanged)
+PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_NO_REVERB" pio run -e tdeck-soft-160x2
+```
+
+`-UESP_AUDIO` really does remove the code: check with
+`xtensa-esp32s3-elf-nm firmware.elf | grep audio_i2s` (no symbols). The env
+keeps the 2.35 MB flash copy only when the flag survives, so the silent build is
+also smaller.
+
+**Reading the report.** The 30-frame run prints:
+
+```
+[audio] synth 10543 us/frame (2 blocks), dropped 0 bytes,
+        start 25 us, end 10580 us, core 0, game 36296 us, join 13 us
+```
+
+- `start` is kick-to-task-start. It must be tens of microseconds; a value near
+  the raster time means the task is not being scheduled.
+- `end` is kick-to-synthesis-done.
+- `join` must be near zero when `end` is below the raster (`[soft] raster`).
+  A join close to `synth` means synthesis is serialised after the raster; the
+  kick is in the wrong place (see `04-platform-spec.md` §3.4).
+- `dropped` counts ring bytes discarded because the producer outran the
+  consumer. Non-zero means the target or the ring needs attention; the target
+  already tracks the previous frame.
+
+For steady state, run free (`-DSM64_FREE_RUN`) and read the per-30-frame
+`[sm64] frame` / `[audio] avg` lines. The first window includes the level's
+bank load; use the second and later windows. Take timing runs with no keyboard
+input (a keypress starts a jump and changes the scene).
+
+**The sound data is generated, and its bit width matters.** The blobs in
+`gen/sound/` were produced by the host build with `--bitwidth 64`. `ALSeqData`
+embeds a pointer, so a 32-bit target must use `--bitwidth 32`; with 64-bit data
+the loader reads the header with the wrong stride and faults in
+`patch_audio_bank()` (`EXCVADDR` is a garbage offset, not the blob address).
+Regenerate just the sound files:
+
+```
+cd sm64
+python3 tools/assemble_sound.py ../gen/sound/samples/ sound/sound_banks/     ../gen/sound/sound_data.ctl ../gen/sound/ctl_header     ../gen/sound/sound_data.tbl ../gen/sound/tbl_header     -DVERSION_US --endian little --bitwidth 32
+python3 tools/assemble_sound.py --sequences ../gen/sound/sequences.bin     ../gen/sound/sequences_header ../gen/sound/bank_sets sound/sound_banks/     sound/sequences.json ../gen/sound/sequences/00_sound_player.m64     sound/sequences/us/*.m64 -DVERSION_US --endian little --bitwidth 32
+```
+
+Then regenerate the `.inc.c` wrappers (`hexdump -v -e '1/1 "0x%X,"' <bin>`).
+`esp_sound_rom.c` pulls the binaries in with `.incbin`, which SCons cannot see;
+`tools/sm64_build.py` declares the dependency now, but if an object ever looks
+stale, delete `esp_sound_rom.c.o` and rebuild.
+
+**Do not put the sound blobs in flash.** They are patched in place; the first
+attempt produced `LoadProhibited` at the `gSoundDataRaw` address. They stay
+writable in `.psram_bss`, with the flash copy only as a boot-time source.
+
+**The amp is loud.** The default is -18 dB. If a test is unexpectedly silent,
+check the `[audio] MAX98357A up` line first, then GPIO10 (`BOARD_POWERON`),
+then `start`/`join` for a stalled task; the I2S init failure path logs and falls
+back to `audio_null` rather than hanging.
+
+---
+
 ## 6. Regression checklist (run before every milestone)
 
 - [ ] Host build still matches the reference ROM hash / renders correctly

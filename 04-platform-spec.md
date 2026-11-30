@@ -294,74 +294,105 @@ selftest only proves the decode.
 
 ## 3. Audio
 
-### 3.1 Hardware
+### 3.1 Hardware — implemented 2026-11-30
 
-From the docs: I2S `WS`=GPIO5, `BCK`=GPIO7, `DOUT`=GPIO6, and there is a
-working `I2SPlay` example in `~/docs/T-deck/examples/`.
+The T-Deck Plus has a **MAX98357A** I2S class-D amplifier (the base-board
+schematic shows the same part; the Plus documentation only mentions the ES7210
+microphone ADC). It is on the I2S bus:
 
-**Verify on your board revision** what actually drives a speaker: the plus
-variant documents an ES7210 (an **ADC** — microphone array), not a DAC. Your
-T-Deck may have an NS4168/MAX98357 class amp on `DOUT`, or may require the
-`CONFIG_TDECK_SPEAKER` build flag. Test with the `I2SPlay` example before
-writing any code.
+| signal | GPIO |
+|---|---|
+| BCLK | 7 |
+| WS / LRCK | 5 |
+| DOUT | 6 |
+| peripheral rail enable | 10 (must be high) |
 
-### 3.2 Format
+`~/docs/T-deck/examples/SimpleTone/` is the reference example; the display
+driver also raises GPIO10, but the audio path does it independently.
 
-The game produces `SAMPLES_HIGH=544` stereo s16 pairs per frame at
-`SAMPLES_HIGH * 2 * 2` bytes = 2 176 bytes per buffer, twice per frame in the
-PC port's `produce_one_frame`. SM64's native rate is 32 000 Hz (US) — check
-`synthesis.c` / the audio defines.
+### 3.2 Format and buffering — implemented
 
-I2S config:
+32 kHz stereo s16. The game produces 544-sample blocks (2,176 bytes); the
+engine's US path is fixed at 32 kHz. The I2S driver is the IDF `i2s_std` API
+(Arduino core 3.x deprecated the old `driver/i2s.h`):
+
 ```
-mode          = MASTER | TX
-sample_rate   = 32000   (or 22050 to halve the synthesis cost)
+sample_rate   = 32000
 bits          = 16
-channels      = 2
-dma_buf_count = 4
-dma_buf_len   = 544     (frames)
-```
-4 buffers × 544 frames = 2 176 samples ≈ 68 ms of latency at 32 kHz.
-That is generous and hides jitter; it is also too much latency for responsive
-SFX. **6 buffers of 256 frames** is a better starting point (~48 ms), tune by
-ear.
-
-### 3.3 `AudioAPI`
-
-```c
-static bool     esp_audio_init(void);
-static int      esp_audio_buffered(void);        // frames queued
-static int      esp_audio_desired(void);         // target queue depth
-static void     esp_audio_play(const uint8_t *buf, size_t len);
-
-struct AudioAPI esp_audio = {
-    esp_audio_init, esp_audio_buffered, esp_audio_desired, esp_audio_play, NULL
-};
+slots         = stereo (Philips / standard I2S)
+dma_desc_num  = 8
+dma_frame_num = 240         (~7.5 ms per descriptor)
+auto_clear    = true        (zeros on underrun, not stale audio)
 ```
 
-`buffered()` returns how many frames are still in flight — the game uses it to
-decide `SAMPLES_HIGH` vs `SAMPLES_LOW` (544 vs 528), i.e. it does its own
-micro-frameskip on audio. You must implement it honestly or you get pitch wobble.
+A 64 KB PSRAM ring (512 ms) sits between synthesis and the driver. The
+synthesis target is **not** a fixed depth: it is the previous frame's wall
+time plus 20 ms, clamped to 60–400 ms. A fixed 100 ms target underran in BOB at
+160×2, where a frame is ~114 ms; one frame of audio is the minimum.
 
-### 3.4 Where the synthesis runs
+Volume is a software right-shift of the samples, `ESP_AUDIO_VOLUME_SHIFT`
+default 3 (1/8 = -18 dB). The MAX98357A's gain is set by its SD_MODE resistor;
+there is no software gain control. The default was quiet on the board.
 
-**Core 0, dedicated task, priority 6** (highest). Argument in
-`01-architecture.md`. The scanout task and the lower raster band are lower
-priority and will be preempted — that is correct, because a dropped video
-frame is invisible and a dropped audio buffer is a click.
+### 3.3 `AudioAPI` — implemented
 
-### 3.5 Cost reduction, if needed
+`src/platform/esp_audio.c` implements the four calls over the ring:
 
-In order, measure each:
-1. **Disable reverb** — the largest single synthesis cost, and inaudible on a
-   small speaker. There is a config/env hook or a compile switch in
-   `synthesis.c`.
-2. **22 050 Hz output** — halves the resample cost. Slight aliasing; test.
-3. **Reduce the note polyphony cap** if SM64's mixer allows it.
-4. **`esp-dsp`** for the FIR/resample inner loops (`dsps_fir_f32`, etc.).
-   Convert the hot loop to float if the fixed-point path is the bottleneck —
-   the S3's FPU makes that a win for FIRs.
-5. **Drop the SFX player** (keep music) as a last resort.
+- `init()` — GPIO10, I2S channel, ring, feeder task. Returns false on failure;
+  the platform then keeps `audio_null` and the game is silent.
+- `buffered()` — bytes queued in the ring (not yet handed to the driver).
+- `get_desired_buffered()` — 100 ms fallback; the frame loop overrides it with
+  the adaptive target above.
+- `play()` — scales and copies into the ring, wakes the feeder. Never blocks
+  on the I2S DMA.
+
+A core-0 feeder task (priority 3) blocks in `i2s_channel_write()` and drains
+the ring in 512-byte chunks.
+
+### 3.4 Where the synthesis runs — implemented, and why it is there
+
+A core-0 task at priority 4, but it is **not** independent of the game loop:
+the US audio path reads sequence-player state that `level_script_execute()` has
+just written, so it cannot overlap game logic. It can overlap the raster.
+
+The raster runs inside `game_loop_one_iteration()`: `display_and_vsync()` calls
+`exec_display_list()` after game logic, and `gfx_run()` rasterises there.
+`exec_display_list()` therefore kicks the synthesis task before `gfx_run()` and
+joins after it. Measured join: **6–13 µs**. Kicking after
+`game_loop_one_iteration()` (the first attempt) is after the raster and costs
+the full synthesis time (join 24.8 ms).
+
+`exec_display_list()` is called once per frame on this build. If the engine
+grows another call site, the kick/join placement has to be revisited.
+
+### 3.5 Sound data
+
+The runtime arrays must be **writable**: `patch_audio_bank()` and
+`alBnkfNew()` patch instrument/wavetable pointers in place. They live in
+`.psram_bss`; a byte-identical flash copy (`esp_sound_rom.c`, `.incbin`) is
+copied in at boot: **2,371 KB in 224 ms**. The generated binaries must be
+`--bitwidth 32` for this 32-bit target — the host's 64-bit headers crash the
+loader (`bench/RESULTS.md`, 2026-11-30). The app partition is 14 MB to hold the
+flash copy.
+
+### 3.6 Cost, and the levers if it needs to be cheaper
+
+At 160×2 in BOB, audio adds **~17 ms/frame (~19 %)** over the silent build:
+engine 88 → ~105 ms, raster 50 → ~60 ms. The synthesis itself (43–46 ms) is
+hidden under the raster; the cost is PSRAM contention, because the 2.37 MB
+sound data and the 201 KB audio heap share the bus with the framebuffer.
+
+Levers, in measured order:
+1. **`-DESP_AUDIO_NO_REVERB`** — cuts synthesis from ~45 to ~35 ms by zeroing
+   `reverbWindowSize` in all 18 presets. It did **not** change the 160×2 BOB
+   frame (still hidden under the raster), but it helps when the raster is
+   short (title screen, 16 ms).
+2. **22 050 Hz output** — would cut synthesis ~30 %, but the engine's
+   parameters and the resampler have to agree; not tried.
+3. **Reduce the note polyphony cap** (`maxSimultaneousNotes`, currently 16).
+4. **`esp-dsp`** for the FIR/resample inner loops — the S3 FPU makes a float
+   FIR a win.
+5. **Drop the SFX player**, keep music, as a last resort.
 
 ---
 
@@ -447,10 +478,11 @@ use `double` at all.
 
 | Task | Core | Priority | Stack | Notes |
 |---|---|---|---|---|
-| audio | 0 | 6 | 8 KB | `create_next_audio_buffer` + I2S |
+| audio synth | 0 | 4 | 6 KB | `create_next_audio_buffer`, kicked/joined in `exec_display_list` |
+| audio out | 0 | 3 | 2 KB | ring -> I2S DMA (`i2s_channel_write`) |
 | input | 0 | 1 | 3 KB | polls at 50 Hz; below scanout on purpose |
-| game + raster | 1 | 5 | 16 KB | the main loop, no helper band |
-| scanout | 0 | 2 | 4 KB | SPI DMA |
+| game + raster | 1 | 1 | 8 KB | Arduino `loopTask`; no helper band |
+| scanout | 0 | 2 | 3 KB | SPI DMA |
 
 Input is on **core 0 and below scanout**, which is the opposite of the
 original plan (*core 1, priority 3, 500 Hz*) and was changed because it was

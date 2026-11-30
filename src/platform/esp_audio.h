@@ -1,0 +1,35 @@
+/*
+ * Experimental audio output: the MAX98357A I2S amplifier on the T-Deck Plus.
+ *
+ * Only compiled when -DESP_AUDIO is set (see platformio.ini, env
+ * tdeck-soft-160x2). The engine's own synthesis still produces the samples;
+ * this file owns the I2S peripheral and a ring buffer, and a task on core 0
+ * feeds the DMA so the frame loop never blocks on the amplifier.
+ */
+#ifndef ESP_AUDIO_H
+#define ESP_AUDIO_H
+
+#include <stdbool.h>
+
+#include "audio/audio_api.h"
+
+#ifdef ESP_AUDIO
+
+// Bring up the amplifier. Returns false if the I2S channel or the ring buffer
+// cannot be allocated; the caller then keeps audio_null and the game is silent.
+bool esp_audio_i2s_init(void);
+
+// The AudioAPI implementation. play() is non-blocking: it copies (and scales)
+// into the ring and wakes the feeder task.
+extern struct AudioAPI audio_i2s;
+
+// Instrumentation for the frame report: time spent in the synthesiser (it runs
+// on core 0, so this is wall time and may include preemption), blocks produced,
+// and bytes the ring had to drop.
+uint32_t esp_audio_synth_us(void);
+uint32_t esp_audio_synth_blocks(void);
+uint32_t esp_audio_dropped_bytes(void);
+
+#endif /* ESP_AUDIO */
+
+#endif /* ESP_AUDIO_H */

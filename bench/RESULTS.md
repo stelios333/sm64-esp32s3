@@ -22,6 +22,104 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-11-30  Experimental game sound: I2S/MAX98357A, synthesis overlapped with the raster
+
+First audio on the board. The T-Deck Plus's MAX98357A is on the I2S bus
+(`BCLK`=GPIO7, `WS`=GPIO5, `DOUT`=GPIO6; peripheral rail GPIO10), fed 32 kHz
+stereo s16 from a 64 KB PSRAM ring. The engine's own US synthesis is used
+unchanged. Software volume is 1/8 (-18 dB) because the amp has a fixed +9 dB
+gain. Enabled with `-DESP_AUDIO`, which is on `env:tdeck-soft-160x2`.
+
+### Three bugs before it made a sound
+
+1. **The blobs were zeros.** They lived in `.psram_bss.sound` (NOLOAD), so the
+   linker discarded their initialiser bytes and the region read as zero:
+   `audio_init()` saw a sequence count of 0 and loaded nothing. They still have
+   to be *writable* - `patch_audio_bank()` patches instrument and wavetable
+   pointers in place, so putting them in flash (the first attempt) crashes with
+   `LoadProhibited` at the `gSoundDataRaw` address on the first
+   `load_banks_immediate()`. Final layout: writable arrays in `.psram_bss`, plus
+   a byte-identical flash copy (`esp_sound_rom.c`, `.incbin` of the generated
+   binaries) copied in at boot: **2,371 KB in 224 ms**.
+2. **64-bit sound data on a 32-bit target.** `gen/endian-and-bitwidth` was
+   `--endian little --bitwidth 64` (the host PC). `ALSeqData` embeds a pointer,
+   so the loader read 16-byte entries as 8-byte ones and computed a garbage
+   offset: `LoadProhibited` in `patch_audio_bank()`, `EXCVADDR 0xf9501eb1`.
+   Regenerated just the sound binaries with `--bitwidth 32`:
+   ctl 134,592→97,856, tbl 2,217,024→2,216,704, sequences 114,432→114,112.
+   The `.inc.c` initialisers were regenerated from the same binaries.
+3. **The app partition had no room.** +2.35 MB of flash copy does not fit the
+   12 MB factory partition. It is now 14 MB (`partitions.csv`); littlefs and
+   coredump moved up. Flash is 12.80 MB / 14 MB. `.psram_bss` is 3,756 KB;
+   PSRAM free at init is 3,843 KB.
+
+### Making it cost the least: overlap, not a bigger frame
+
+The US audio path is synchronous: `create_next_audio_buffer()` reads sequence
+state that `level_script_execute()` has just written, so it must not run while
+game logic runs. But it does not have to run during the raster either, and the
+raster is **not** in `gfx_end_frame()`: the engine calls `exec_display_list()`
+from `display_and_vsync()` inside `game_loop_one_iteration()`, after game logic
+and before the next frame. `exec_display_list()` now kicks a core-0 synthesis
+task before `gfx_run()` and joins after it. The join measures **6–13 µs**;
+synthesis runs under the raster.
+
+A first version kicked after `game_loop_one_iteration()`, which is *after* the
+raster, and paid the full synthesis time: join 24.8 ms, engine 116.7 ms. The
+current placement is worth ~12 ms/frame.
+
+I2S is a second core-0 task (priority 3) that blocks in the driver and drains
+the ring; the frame thread never blocks on the amplifier. The synthesis task is
+priority 4, the display push 2.
+
+### Measured: 160×2, BOB, free-run 30-frame windows, hands off
+
+| build | engine/frame | raster/frame | synth | join | fps |
+|---|---|---|---|---|---|
+| silent (`-UESP_AUDIO`) | 87.4–90.1 ms | 49.9–50.1 ms | — | — | ~11.2 |
+| audio, reverb on | 101.7–129.1 ms (avg ~113) | 58.5–65.1 ms | 43–46 ms | 6–9 µs | ~8.8 |
+| audio, `-DESP_AUDIO_NO_REVERB` | 101.4–115.2 ms (avg ~106) | 59.9–62.2 ms | 33–36 ms | 6 µs | ~9.4 |
+
+- **Audio costs ~17 ms/frame (~19 %) at 160×2 BOB**, and it is not the
+  synthesis time (that is hidden). The raster itself slows from 50 to ~60 ms
+  and game logic from ~38 to ~45 ms: the synthesiser reads the 2.37 MB sound
+  data and the 201 KB audio heap from PSRAM, on the same bus the raster writes
+  the framebuffer to.
+- **Reverb is 10 ms of synthesis but 0 ms of frame** at this resolution: it
+  fits under the raster either way. It stays on (it is part of the music);
+  `-DESP_AUDIO_NO_REVERB` is the lever for a scene whose raster is lighter.
+  At the title screen the raster is 16 ms, so synthesis is partly exposed.
+- Title screen, final `tdeck-soft-160x2` build, 30 frames: engine **36.4 ms**,
+  raster **16.3 ms**, synth 10.5 ms, join 13 µs, **26.5 fps**, checksum
+  `08e53f8f` unchanged.
+
+### Volume
+
+Samples are shifted right by `ESP_AUDIO_VOLUME_SHIFT` (default 3 = 1/8 =
+-18 dB); this was quiet on the board. Override at build time, e.g.
+`-DESP_AUDIO_VOLUME_SHIFT=2` for 1/4 or `=4` for 1/16. The amp's own gain is
+set by the SD_MODE resistor, not software.
+
+### Reproducing the A/B
+
+```
+# audio on (the env default)
+pio run -e tdeck-soft-160x2
+
+# silent, same tree: -U comes after the env's -D on the command line
+PLATFORMIO_BUILD_FLAGS="-UESP_AUDIO" pio run -e tdeck-soft-160x2
+
+# steady-state windows in BOB (free-run; reports every 30 frames)
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+```
+
+If the generated sound binaries are ever regenerated, `esp_sound_rom.c.o` must
+be rebuilt; `tools/sm64_build.py` now declares that dependency so a normal
+build does it.
+
+---
+
 ## 2026-11-30  Tier 2 item 8: Q16.16 fragment loop — built, measured, rejected
 
 The plan expected fixed point to attack 118 of the 170 ms in BOB

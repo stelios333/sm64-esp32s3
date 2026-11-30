@@ -2,54 +2,102 @@
  * Sound data blobs.
  *
  * Upstream declares these arrays as plain `unsigned char []`, so they land in
- * .data and therefore in internal DRAM: 2.4 MB of it, which does not fit in
- * the 342 KB the S3 has. On the N64 that is fine (4 MB RDRAM); here it is the
- * single biggest cause of the link overflow.
+ * .data: 2.4 MB of writable data that would have to live in the 342 KB of
+ * internal DRAM, which does not fit. On the N64 that is fine (4 MB RDRAM).
  *
- * IMPORTANT — these are NOT flash-resident today, despite the attribute name.
- * The section is `.psram_bss.sound`, which sm64_psram.ld matches with
- * `*(.psram_bss .psram_bss.*)`, so the arrays go into the NOLOAD .psram_bss
- * output section. The initialiser bytes below are therefore discarded and the
- * region is zero-filled at boot (see esp_memory.c), which means audio_init()
- * reads a sequence count of 0 and loads nothing. With the audio API set to
- * audio_null that is inaudible; it must be fixed before real audio is enabled.
+ * They have to be writable: src/audio/load.c's patch_audio_bank()/alBnkfNew()
+ * patch instrument and wavetable pointers in place. Putting them in flash (the
+ * first attempt at experimental audio, 2026-11-30) faults on the first
+ * load_banks_immediate() with a LoadProhibited at the gSoundDataRaw address.
+ * So the arrays stay in `.psram_bss` (NOLOAD, writable, claimed from the PSRAM
+ * heap at boot), and a byte-identical copy is linked in flash by
+ * esp_sound_rom.c. sm64_sound_data_load() copies it into the PSRAM arrays once
+ * at boot, before audio_init().
  *
- * They are kept here rather than moved to real flash because the blobs are
- * 2.4 MB and the current 10.36 MB image would no longer fit the 12 MB factory
- * partition. See bench/RESULTS.md, 2026-11-30, for the measurement that
- * exposed this (a bootloop that was blamed on this section but was actually
- * the PSRAM claim ordering).
+ * The flash copy is `.incbin` of the same generated binary that produced the
+ * .inc.c initialisers below (tools/assemble_sound.py writes both). Verified
+ * byte-identical: ctl 134,592 / tbl 2,217,024 / sequences 114,432 /
+ * bank_sets 160. The initialisers here are therefore only a way to get the
+ * array sizes right; the linker discards them because the output section is
+ * NOLOAD.
  *
- * The blobs are read exactly once by src/audio/load.c; nothing writes to them,
- * so the section attribute is the only thing needed - no `const` qualifier,
- * because src/audio/load.c declares them non-const and C would reject the
- * type mismatch.
- *
- * IMPORTANT: this must stay in sync with sound/sound_data.c upstream. If that
- * file gains a new blob, add it here too.
+ * IMPORTANT: this must stay in sync with sound/sound_data.c upstream and with
+ * esp_sound_rom.c. If upstream adds a blob, add it in both places.
  */
 
+#include <string.h>
+
+#include <esp_timer.h>
+
 #include "macros.h"
+#include "sm64_log.h"
+#include "esp_sound_data.h"
 
-// Goes into .psram_bss via the `.psram_bss.*` glob in sm64_psram.ld; see the
-// file comment - this is NOLOAD BSS today, not flash. Do not rename this
-// without checking the app partition size and audio_init()'s heap arithmetic.
-#define FLASH_RODATA __attribute__((section(".psram_bss.sound")))
+#define SOUND_PSRAM __attribute__((section(".psram_bss.sound")))
 
-FLASH_RODATA unsigned char gSoundDataADSR[] = {
+SOUND_PSRAM unsigned char gSoundDataADSR[] = {
 #include "sound/sound_data.ctl.inc.c"
 };
 
-FLASH_RODATA unsigned char gSoundDataRaw[] = {
+SOUND_PSRAM unsigned char gSoundDataRaw[] = {
 #include "sound/sound_data.tbl.inc.c"
 };
 
-FLASH_RODATA unsigned char gMusicData[] = {
+SOUND_PSRAM unsigned char gMusicData[] = {
 #include "sound/sequences.bin.inc.c"
 };
 
 #ifndef VERSION_SH
-FLASH_RODATA unsigned char gBankSetsData[] = {
+SOUND_PSRAM unsigned char gBankSetsData[] = {
 #include "sound/bank_sets.inc.c"
 };
+#endif
+
+#ifdef ESP_AUDIO
+// Start/end symbols from the .incbin copy in esp_sound_rom.c.
+extern const unsigned char gSoundDataADSR_rom[];
+extern const unsigned char gSoundDataADSR_rom_end[];
+extern const unsigned char gSoundDataRaw_rom[];
+extern const unsigned char gSoundDataRaw_rom_end[];
+extern const unsigned char gMusicData_rom[];
+extern const unsigned char gMusicData_rom_end[];
+extern const unsigned char gBankSetsData_rom[];
+extern const unsigned char gBankSetsData_rom_end[];
+
+static void copy_blob(void *dst, size_t dst_size, const unsigned char *rom,
+                      const unsigned char *rom_end, const char *name) {
+    size_t n = (size_t) (rom_end - rom);
+    if (n != dst_size) {
+        // A mismatch means the generated .bin and .inc.c disagree. Do not
+        // overrun either side; the sound data will be partially stale and the
+        // engine's own checks may fail, but the board stays up.
+        ESP_LOG("[audio] %s size mismatch: rom %u, ram %u\n", name,
+                (unsigned) n, (unsigned) dst_size);
+        if (n > dst_size) {
+            n = dst_size;
+        }
+    }
+    memcpy(dst, rom, n);
+}
+
+void sm64_sound_data_load(void) {
+    const int64_t t0 = esp_timer_get_time();
+    copy_blob(gSoundDataADSR, sizeof(gSoundDataADSR), gSoundDataADSR_rom,
+              gSoundDataADSR_rom_end, "ctl");
+    copy_blob(gSoundDataRaw, sizeof(gSoundDataRaw), gSoundDataRaw_rom,
+              gSoundDataRaw_rom_end, "tbl");
+    copy_blob(gMusicData, sizeof(gMusicData), gMusicData_rom,
+              gMusicData_rom_end, "seq");
+    copy_blob(gBankSetsData, sizeof(gBankSetsData), gBankSetsData_rom,
+              gBankSetsData_rom_end, "bank_sets");
+    const uint32_t us = (uint32_t) (esp_timer_get_time() - t0);
+    ESP_LOG("[audio] sound data %u KB loaded into PSRAM in %u.%03u ms\n",
+            (unsigned) ((sizeof(gSoundDataADSR) + sizeof(gSoundDataRaw)
+                         + sizeof(gMusicData) + sizeof(gBankSetsData)) / 1024),
+            (unsigned) (us / 1000), (unsigned) (us % 1000));
+}
+#else
+void sm64_sound_data_load(void) {
+    // Silent build: the blobs stay zero-filled, exactly as before.
+}
 #endif

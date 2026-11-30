@@ -363,3 +363,16 @@ pre-item-8 reference (`5b1965b5`, 169.9 ms).
 4. Texcache format (RGBA5551) is still not worth 5.6 % on its own.
 
 ---
+
+---
+
+# Status — experimental audio added (2026-11-30)
+
+Sound is now on in `env:tdeck-soft-160x2` only, behind `-DESP_AUDIO`: MAX98357A
+I2S at 32 kHz stereo, software volume 1/8, synthesis on core 0 kicked inside
+`exec_display_list()` so it overlaps the raster (join 6–13 µs). At 160×2 in BOB
+the frame goes from ~88 ms silent to ~105 ms with audio; synthesis itself is
+hidden under the raster, and the ~17 ms is PSRAM contention. Details:
+`bench/RESULTS.md` 2026-11-30 and `00-decisions.md` D17. This does not change
+the renderer ordering above; the framebuffer-traffic item is still the next
+renderer job.

@@ -1,9 +1,12 @@
 # Name,    Type, SubType,  Offset,   Size,     Flags
-# Phase 1 bring-up table: everything (engine + assets) is compiled into the app,
-# so the app partition has to hold ~6 MB. Shrink it once assets move to their
+# Phase 1 bring-up table: everything (engine + assets + the 2.35 MB sound
+# blobs) is compiled into the app, so the app partition has to hold ~12.7 MB.
+# It was 12 MB until experimental audio moved the sound data out of NOLOAD
+# PSRAM and into flash (2026-11-30); the 16 MB module has room, so the app is
+# 14 MB and littlefs/coredump moved up. Shrink this once assets move to their
 # own mmapped partition (see 05-memory-and-flash.md).
 nvs,       data, nvs,      0x9000,   0x4000,
 phy_init,  data, phy,      0xd000,   0x1000,
-factory,   app,  factory,  0x20000,  0xC00000,
-littlefs,  data, littlefs, 0xC20000, 0x100000,
-coredump,  data, coredump, 0xD20000, 0x10000,
+factory,   app,  factory,  0x20000,  0xE00000,
+littlefs,  data, littlefs, 0xE20000, 0x100000,
+coredump,  data, coredump, 0xF20000, 0x10000,

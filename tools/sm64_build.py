@@ -65,4 +65,35 @@ def add(root, rel_files, variant_root):
 add(SM64_DIR, src_files, "sm64")
 add(GEN_DIR, gen_files, "gen")
 
+# The sound headers embed pointers (ALSeqData), so the host's word size leaks
+# into the generated data. The device is 32-bit; 64-bit data crashes the audio
+# loader in patch_audio_bank() with a garbage offset. Catch it here rather than
+# after a flash cycle.
+_endian_file = os.path.join(GEN_DIR, "endian-and-bitwidth")
+if os.path.isfile(_endian_file):
+    with open(_endian_file) as _f:
+        _endian = _f.read()
+    if "--bitwidth 64" in _endian:
+        sys.stderr.write(
+            "\n*** gen/sound was generated for a 64-bit host. The device is "
+            "32-bit; regenerate the sound blobs with --bitwidth 32 "
+            "(08-testing-and-debug.md 5.ag). ***\n\n"
+        )
+        env.Exit(1)
+
+# esp_sound_rom.c pulls the generated sound binaries in with .incbin, which
+# SCons's dependency scanner cannot see. Delete a stale object here so the
+# normal build recompiles it. (This bit us once: the flash copy stayed at the
+# old 64-bit layout while the C arrays were 32-bit. env.Depends() on the object
+# path did not attach, verified by touching a bin and watching it not rebuild.)
+_build_dir = env.subst("$BUILD_DIR")
+if not os.path.isabs(_build_dir):
+    _build_dir = os.path.join(project_dir, _build_dir)
+_sound_rom_obj = os.path.join(_build_dir, "src", "platform", "esp_sound_rom.c.o")
+_sound_bins = [os.path.join(GEN_DIR, "sound", name)
+               for name in ("sound_data.ctl", "sound_data.tbl", "sequences.bin", "bank_sets")]
+if os.path.isfile(_sound_rom_obj) and any(
+        os.path.getmtime(b) > os.path.getmtime(_sound_rom_obj) for b in _sound_bins):
+    os.remove(_sound_rom_obj)
+
 print("sm64: %d engine sources + %d generated sources" % (len(src_files), len(gen_files)))

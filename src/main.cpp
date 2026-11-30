@@ -20,6 +20,17 @@
 
 #include "sm64_log.h"
 
+#ifdef ESP_AUDIO
+extern "C" uint32_t esp_audio_synth_us(void);
+extern "C" uint32_t esp_audio_synth_blocks(void);
+extern "C" uint32_t esp_audio_dropped_bytes(void);
+extern "C" uint32_t esp_audio_game_us(void);
+extern "C" uint32_t esp_audio_join_us(void);
+extern "C" uint32_t esp_audio_start_latency_us(void);
+extern "C" uint32_t esp_audio_end_latency_us(void);
+extern "C" int esp_audio_synth_core(void);
+#endif
+
 // How many frames to run before reporting. The intro level script runs the
 // castle grounds; enough frames to get past setup and into steady state.
 // Overridable from the build: every softrast env sets 30, because a frame there
@@ -270,6 +281,16 @@ void platform_frame_done(void) {
         sLastRasterUs = esp_soft_raster_us;
         ESP_LOG("[sm64] frame %u us=%u rast=%u\n", (unsigned) sFrameNo,
                 (unsigned) frame_us, (unsigned) raster_us);
+#ifdef ESP_AUDIO
+        // Cumulative averages: by frame 60 the startup bank load is amortised.
+        ESP_LOG("[audio] avg synth %u us, start %u us, end %u us, core %d, game %u us, join %u us\n",
+                (unsigned) (esp_audio_synth_us() / sFrameNo),
+                (unsigned) (esp_audio_start_latency_us() / sFrameNo),
+                (unsigned) (esp_audio_end_latency_us() / sFrameNo),
+                esp_audio_synth_core(),
+                (unsigned) (esp_audio_game_us() / sFrameNo),
+                (unsigned) (esp_audio_join_us() / sFrameNo));
+#endif
 #else
         ESP_LOG("[sm64] frame %u us=%u\n", (unsigned) sFrameNo, (unsigned) frame_us);
 #endif
@@ -319,6 +340,21 @@ void platform_frame_done(void) {
                     (unsigned) (esp_soft_texels / SM64_FRAMES
                                     ? cycles / (esp_soft_texels / SM64_FRAMES) : 0));
         }
+#endif
+#ifdef ESP_AUDIO
+        // Wall time in the synthesis task (core 0), not CPU cycles: it can be
+        // preempted by the display push. Compare with the raster: the part that
+        // does not overlap is what the frame actually paid.
+        ESP_LOG("[audio] synth %u us/frame (%u blocks), dropped %u bytes, "
+                "start %u us, end %u us, core %d, loop %u us, join %u us\n",
+                (unsigned) (esp_audio_synth_us() / SM64_FRAMES),
+                (unsigned) (esp_audio_synth_blocks() / SM64_FRAMES),
+                (unsigned) esp_audio_dropped_bytes(),
+                (unsigned) (esp_audio_start_latency_us() / SM64_FRAMES),
+                (unsigned) (esp_audio_end_latency_us() / SM64_FRAMES),
+                esp_audio_synth_core(),
+                (unsigned) (esp_audio_game_us() / SM64_FRAMES),
+                (unsigned) (esp_audio_join_us() / SM64_FRAMES));
 #endif
 #ifdef ENABLE_DISPLAY
         ESP_LOG("[disp] conv %u us, spi %u us (%u.%03u ms), wait %u us, total %u us/frame\n",

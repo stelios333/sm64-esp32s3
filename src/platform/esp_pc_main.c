@@ -23,6 +23,12 @@
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
 
+#ifdef ESP_AUDIO
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#endif
+
 #include "sm64.h"
 #include "game/memory.h"
 #include "game/game_init.h"
@@ -33,10 +39,15 @@
 #include "gfx/gfx_window_manager_api.h"
 #include "audio/audio_api.h"
 #include "audio/audio_null.h"
+#ifdef ESP_AUDIO_NO_REVERB
+#include "audio/data.h"
+#endif
 
 #include "esp_platform.h"
 #include "esp_boot_level.h"
 #include "esp_save.h"
+#include "esp_audio.h"
+#include "esp_sound_data.h"
 
 #ifdef ENABLE_SOFTRAST
 #include "softrast/gfx_soft.h"
@@ -68,8 +79,10 @@ static struct GfxRenderingAPI *rendering_api;
 
 static bool sInited;
 
-// The audio task is never dispatched off-core yet; the buffer is produced
-// synchronously in produce_one_frame().
+// The N64 audio thread is not used: the US path is driven synchronously by
+// create_next_audio_buffer(). When -DESP_AUDIO is on, that runs on a core-0
+// task kicked from exec_display_list() so it overlaps the raster; otherwise it
+// runs inline in sm64_produce_one_frame().
 void dispatch_audio_sptask(UNUSED struct SPTask *spTask) {
 }
 
@@ -77,11 +90,30 @@ void set_vblank_handler(UNUSED s32 index, UNUSED struct VblankHandler *handler,
                         UNUSED OSMesgQueue *queue, UNUSED OSMesg *msg) {
 }
 
+#ifdef ESP_AUDIO
+static bool sAudioAsync;
+static void audio_frame_kick(void);
+static void audio_frame_join(void);
+#endif
+
 void exec_display_list(struct SPTask *spTask) {
     if (!sInited) {
         return;
     }
+#ifdef ESP_AUDIO
+    // Game logic has finished building this frame's display list, so the audio
+    // sequence state is stable. Synthesise on core 0 while core 1 rasterises;
+    // join before returning so the next game-logic frame cannot race it.
+    if (sAudioAsync) {
+        audio_frame_kick();
+    }
+#endif
     gfx_run((Gfx *) spTask->task.t.data_ptr);
+#ifdef ESP_AUDIO
+    if (sAudioAsync) {
+        audio_frame_join();
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -92,24 +124,163 @@ void exec_display_list(struct SPTask *spTask) {
 #define SAMPLES_HIGH 544
 #define SAMPLES_LOW 528
 
+// Two 544-sample blocks: the classic PC-port pacing for a ~16 ms frame.
+// The PCM scratch lives in PSRAM: internal DRAM is the scarce resource, and
+// 128 KB/s of audio traffic is nothing against the 35 MB/s PSRAM measured for
+// the rasteriser (bench/RESULTS.md).
+#define AUDIO_SCRATCH __attribute__((section(".psram_bss")))
+
+static void audio_produce_blocks(u32 num_audio_samples) {
+    static s16 audio_buffer[SAMPLES_HIGH * 2 * 2] AUDIO_SCRATCH;
+    for (int i = 0; i < 2; i++) {
+        create_next_audio_buffer(audio_buffer + i * (num_audio_samples * 2),
+                                 num_audio_samples);
+    }
+    audio_api->play((const uint8_t *) audio_buffer, 2 * num_audio_samples * 4);
+}
+
+#ifdef ESP_AUDIO
+// --- Audio synthesis on core 0 ---------------------------------------------
+//
+// The US audio path is synchronous: create_next_audio_buffer() reads the
+// sequence-player state that game_loop_one_iteration() has just updated, so it
+// must not run while game logic runs. It does not have to run during the
+// raster either. After game logic, exec_display_list() hands the request to
+// this task and then rasterises; the join after gfx_run() is the only
+// synchronisation, so game logic can never race with the synthesiser.
+//
+// That makes the audio cost overlap with the raster instead of adding to the
+// frame. When the raster is shorter than the synthesis (possible at 160x120),
+// the join waits for the difference - still no worse than doing it inline.
+#define ESP_AUDIO_MAX_BLOCKS 16
+// create_next_audio_buffer() writes num_samples * 2 s16 = one stereo block.
+#define ESP_AUDIO_BLOCK_BYTES (SAMPLES_HIGH * 2 * (int) sizeof(s16))
+// Keep at least one frame plus this much audio queued. The ring is 512 ms, so
+// the cap below leaves room for the burst that refills it.
+#define ESP_AUDIO_MARGIN_MS 20
+#define ESP_AUDIO_MIN_TARGET_BYTES (60 * 128)     // 60 ms at 32 kHz stereo s16
+#define ESP_AUDIO_MAX_TARGET_BYTES (400 * 128)    // 400 ms
+
+static SemaphoreHandle_t sAudioKick;
+static SemaphoreHandle_t sAudioDone;
+static volatile uint32_t sAudioTargetBytes = 100 * 128;
+static volatile uint32_t sPrevFrameUs = 40000;
+static volatile uint32_t sAudioSynthUs;
+static volatile uint32_t sAudioSynthBlocks;
+static volatile uint32_t sGameUs;
+static volatile uint32_t sJoinUs;
+static volatile uint32_t sKickUs;
+static volatile uint32_t sStartLatencyUs;
+static volatile uint32_t sEndLatencyUs;
+static volatile int sSynthCore = -1;
+static s16 sAudioSynthBuf[SAMPLES_HIGH * 2] AUDIO_SCRATCH;
+
+uint32_t esp_audio_synth_us(void) {
+    return sAudioSynthUs;
+}
+
+uint32_t esp_audio_synth_blocks(void) {
+    return sAudioSynthBlocks;
+}
+
+uint32_t esp_audio_game_us(void) {
+    return sGameUs;
+}
+
+uint32_t esp_audio_join_us(void) {
+    return sJoinUs;
+}
+
+uint32_t esp_audio_start_latency_us(void) {
+    return sStartLatencyUs;
+}
+
+uint32_t esp_audio_end_latency_us(void) {
+    return sEndLatencyUs;
+}
+
+int esp_audio_synth_core(void) {
+    return sSynthCore;
+}
+
+static void audio_synth_task(void *) {
+    for (;;) {
+        xSemaphoreTake(sAudioKick, portMAX_DELAY);
+        sSynthCore = xPortGetCoreID();
+        sStartLatencyUs += (uint32_t) esp_timer_get_time() - sKickUs;
+        const int target = (int) sAudioTargetBytes;
+        const int64_t t0 = esp_timer_get_time();
+        int blocks = 0;
+        for (int i = 0; i < ESP_AUDIO_MAX_BLOCKS && audio_api->buffered() < target; i++) {
+            create_next_audio_buffer(sAudioSynthBuf, SAMPLES_HIGH);
+            audio_api->play((const uint8_t *) sAudioSynthBuf, ESP_AUDIO_BLOCK_BYTES);
+            blocks++;
+        }
+        sAudioSynthUs += (uint32_t) (esp_timer_get_time() - t0);
+        sAudioSynthBlocks += (uint32_t) blocks;
+        sEndLatencyUs += (uint32_t) esp_timer_get_time() - sKickUs;
+        xSemaphoreGive(sAudioDone);
+    }
+}
+
+static void audio_frame_kick(void) {
+    // Target = the previous frame's wall time plus a margin, converted to
+    // 32 kHz stereo bytes. One frame of audio is the minimum that keeps the
+    // DAC fed; the margin absorbs jitter. A fixed 100 ms target underran in
+    // BOB at 160x2, where a frame is ~114 ms.
+    uint32_t target = (sPrevFrameUs / 1000u + ESP_AUDIO_MARGIN_MS) * 128u;
+    if (target < ESP_AUDIO_MIN_TARGET_BYTES) {
+        target = ESP_AUDIO_MIN_TARGET_BYTES;
+    } else if (target > ESP_AUDIO_MAX_TARGET_BYTES) {
+        target = ESP_AUDIO_MAX_TARGET_BYTES;
+    }
+    sAudioTargetBytes = target;
+    sKickUs = (uint32_t) esp_timer_get_time();
+    xSemaphoreGive(sAudioKick);
+}
+
+static void audio_frame_join(void) {
+    const int64_t j0 = esp_timer_get_time();
+    const bool done = xSemaphoreTake(sAudioDone, pdMS_TO_TICKS(5000)) == pdTRUE;
+    sJoinUs += (uint32_t) (esp_timer_get_time() - j0);
+    if (!done) {
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            ESP_LOG("[audio] synthesis join timed out\n");
+        }
+    }
+}
+#endif
+
 void sm64_produce_one_frame(void) {
     int64_t t0 = esp_timer_get_time();
     gfx_start_frame();
+#ifdef ESP_AUDIO
+    const int64_t g0 = esp_timer_get_time();
+#endif
     game_loop_one_iteration();
+#ifdef ESP_AUDIO
+    sGameUs += (uint32_t) (esp_timer_get_time() - g0);
+#endif
 
-    int samples_left = audio_api->buffered();
-    u32 num_audio_samples =
-        samples_left < (u32) audio_api->get_desired_buffered() ? SAMPLES_HIGH : SAMPLES_LOW;
-
-    static s16 audio_buffer[SAMPLES_HIGH * 2 * 2];
-    for (int i = 0; i < 2; i++) {
-        create_next_audio_buffer(audio_buffer + i * (num_audio_samples * 2), num_audio_samples);
+#ifdef ESP_AUDIO
+    if (!sAudioAsync)
+#endif
+    {
+        int samples_left = audio_api->buffered();
+        u32 num_audio_samples =
+            samples_left < (u32) audio_api->get_desired_buffered() ? SAMPLES_HIGH : SAMPLES_LOW;
+        audio_produce_blocks(num_audio_samples);
     }
-    audio_api->play((const uint8_t *) audio_buffer, 2 * num_audio_samples * 4);
 
     gfx_end_frame();
 
-    esp_gfx_stats.engine_us += (uint32_t) (esp_timer_get_time() - t0);
+    const uint32_t frame_us = (uint32_t) (esp_timer_get_time() - t0);
+    esp_gfx_stats.engine_us += frame_us;
+#ifdef ESP_AUDIO
+    sPrevFrameUs = frame_us;
+#endif
 
     platform_frame_done();
 
@@ -127,6 +298,11 @@ void sm64_main(void) {
     // Zero .psram_bss (NOLOAD, so the startup code does not) and make sure the
     // PSRAM heap has been told to keep its hands off it.
     sm64_psram_init();
+
+    // The writable sound arrays live in .psram_bss; fill them from the
+    // flash-resident copy before audio_init() reads them. No-op without
+    // -DESP_AUDIO.
+    sm64_sound_data_load();
 
     // Bring the save image up before the engine reads it: thread5_game_loop()
     // calls save_file_load_all() during setup. This is also where the fake
@@ -157,7 +333,37 @@ void sm64_main(void) {
 
     gfx_init(wm_api, rendering_api, "Super Mario 64", false);
 
+#ifdef ESP_AUDIO
+    // Experimental I2S output. The synthesiser task is only started if the
+    // amplifier came up; otherwise the frame loop keeps the old silent path.
+    if (esp_audio_i2s_init()) {
+        sAudioKick = xSemaphoreCreateBinary();
+        sAudioDone = xSemaphoreCreateBinary();
+        audio_api = &audio_i2s;
+        if (sAudioKick != NULL && sAudioDone != NULL &&
+            xTaskCreatePinnedToCore(audio_synth_task, "audio_synth", 6144, NULL, 4,
+                                    NULL, 0) == pdPASS) {
+            sAudioAsync = true;
+        } else {
+            ESP_LOG("[audio] synth task failed; staying silent\n");
+            audio_api = &audio_null;
+        }
+    } else {
+        audio_api = &audio_null;
+    }
+#else
     audio_api = &audio_null;
+#endif
+
+#ifdef ESP_AUDIO_NO_REVERB
+    // Reverb is the largest single synthesis cost and the least noticeable on
+    // a small mono speaker. Zeroing the window in every preset makes every
+    // audio_reset_session() (level loads included) skip the reverb buffers and
+    // mixing. This is an experimental-build switch, not the default.
+    for (int i = 0; i < 18; i++) {
+        gAudioSessionPresets[i].reverbWindowSize = 0;
+    }
+#endif
 
     audio_init();
     sound_init();
