@@ -1,0 +1,334 @@
+Where the 143 ms actually goes (320×240, 40 MHz SPI)
+stage	ms	%	source
+rasteriser (draw_triangles)	75.6	53	measured (esp_soft_raster_us)
+SPI push	31.3	22	measured, 98 % of wire time
+ARGB→RGB565 conversion	10.1	7	measured
+clears + sky fill	~13.6	9	inferred, see below
+engine, non-clear	~12.8	9	measured minus the above
+The inferred row is worth pinning down because it's pure waste: other is 26.4 / 20.6 / 16.4 ms at 320×240 / 240×180 / 160×120. A full-frame memset(z_buffer) (gfx_soft.c:650) plus the sky fill_rect (gfx_soft.c:921) is 460,800 / 259,200 / 115,200 bytes at those resolutions. The differences between them fit 34 MB/s — exactly the documented PSRAM memset rate to within 3 %. So ~13.6 ms/frame at 320×240 is spent clearing PSRAM, and the engine proper is a flat ~13 ms.
+Two more inferred-but-large terms inside the rasteriser: z read+write is 307 KB/frame and the texcache is hit per fragment → total PSRAM traffic is roughly 1.5 MB/frame ≈ 44 ms at 34 MB/s. The renderer is not purely CPU-bound. That reframes the optimisation list: bandwidth and cycles both matter.
+Tier 1 — cheap, one flash cycle each, big
+1. Kill the per-fragment divide — gfx_soft.c:519, w = 1.f / p[3]; sits inside the pixel loop (necessarily — p[3] is interpolated 1/w). Replace with recip0.s + one Newton–Raphson step (~6 cycles, ~22 bits, plenty for a colour multiplier). Also available: the combiner multiplies its props by z and the shader multiplies by the interpolated 1/w; one of those can absorb the reciprocal.
+Caveat I want to measure rather than assume: libgcc's __divsf3 may already use recip0.s internally, in which case this is 30–40 cycles not 255. Either way 6 is better, but the gain could be −10 ms or −35 ms. This is the first experiment.
+2. LUTs → arithmetic (rgba_modulate, rgba_blend, ~lines 240–260): each call is 4 or 8 random reads into 64 KB mult_tab + 128 KB lerp_tab in PSRAM. Replacing with mul8() (~4 instructions, exact) removes up to 12 PSRAM lookups per fragment and frees 256 KB of .psram_bss. Estimate −5 to −15 ms.
+3. Clear with DMA, don't clear with the CPU. 460 KB of streaming writes at 34 MB/s. Either GDMA-memset both buffers asynchronously (hide it behind the display-list walk, ~13 ms of other work) or, better, don't clear the framebuffer at all if the sky fill covers every pixel. Combined with 565 output this drops to ~9 ms of traffic. Estimate −10 ms and it's hideable, so possibly −13.6.
+4. Async scanout. esp_display_present() currently blocks inside swap_buffers_end() (esp_gfx_dummy.c:88). Double-buffer the 150 KB staging buffer and push from a task on core 0. The SPI reads staging from PSRAM while the rasteriser writes the framebuffer to PSRAM, so you won't get all 31.3 ms back — expect 60–80 % of it hidden. −20 to −25 ms. Cheapest big win after the divide.
+Tier 2 — medium effort, compounding
+5. RGB565 output end to end. Removes the 10.1 ms conversion outright, halves framebuffer write traffic and clear cost, and reduces cache pressure. Blending in 565 is a few extra shifts. Already in the plan (03-renderer-spec.md §5.3); measured reason to do it now is −15 ms at 320×240.
+6. De-indirect the inner loop. Two indirect calls per fragment: draw_fn(...) and cur_shader->combine(...). The rasteriser already has rast_fn_6..N per shader, so fold the combiner into those variants and specialise by nprops. Estimate −3 to −8 ms; also what makes a fixed-point rewrite tractable.
+7. Texture path. Texcache is only 64 KB for this scene — it would fit in a 32 KB internal-RAM hot window (74 KB internal free, 30 KB largest block today). Random PSRAM texel reads through the 32 KB dcache also evict everything else, so this may pay more than its size suggests. Needs the sampler specialisation from (6) to measure honestly.
+8. Fixed point inner loop (D4). Removes float compares/__eqsf2, enables the 32-bit MACs and lets gradients ride in registers. Biggest single rewrite, biggest ceiling. Do it after 1, 2, 6 so each step is measured independently.
+9. Dual-core band split. Not an optimisation on top of a working baseline — with (4) it's where half the frame time comes from. Balanced case at 320×240: one band ~38 ms raster vs 31 ms SPI on core 0, other band ~38 ms on core 1 → ~50–55 ms/frame without touching the rasteriser.
+10. z/framebuffer in internal RAM. 10–20× faster than PSRAM for both clear and random traffic. 320×240 doesn't fit (300 KB+), 240×180 z alone is 84 KB (doesn't fit either), 160×120 z+565fb is 77 KB (fits). This is what forces the resolution decision, and it argues for banded rendering at higher resolutions.
+Ordering, with the target in view
+Rough model, 240×180, after tiers 1–2 and (5)+(9): raster ~26–35 ms, engine 13, clears ~5, conversion ~0, SPI 17.8 hidden → CPU work 44–53 ms over two cores → 22–31 ms/frame = 32–45 fps. That's the plan's "~2× at 240×180" and it lands at or above 30 fps without fixed point. At 320×240 the same treatment gives ~35–45 ms = 22–28 fps, so 320×240 probably needs (8) as well.
+So: reciprocal → LUT arithmetic → DMA clear → async scanout → 565 → dual core, re-measuring after each. That's six flashes, ~8 minutes of measurement, and it should get 240×180 to 30 fps.
+Before spending any of that
+We're missing the one number that decides between tier 1 and tier 2: fragments/frame and cycles per fragment. Current raster time implies 180–450 cycles/fragment depending on overdraw (which we've never counted — 1.35× is the feasibility estimate, not our scene). I'd add a fragment counter (tested vs z-passed), a texel counter, and split esp_soft_raster_us into z-test / combine / store. Cheap, and it tells us whether the divide is 20 % or 50 % of the raster before rewriting anything.
+Traps to avoid
+- Lowering render resolution to save SPI: measured not to work — the panel receives 76,800 px regardless; you pay the 31.3 ms again on upscale.
+- Frameskip as a frame-time fix: doesn't help unless you also skip the push (D11); the 30 Hz logic tick and the panel are both still there.
+- 80 MHz SPI is tempting (−15.2 ms, the single cheapest 15 ms available) but it's above the ST7789's ~62.5 MHz write-cycle limit. It needs your eyes on the panel before it becomes the default — that's still the open item.
+
+  **Resolved 2026-11-29:** checked on the panel, no artefacts; 80 MHz is now the default for `tdeck-soft`.
+What would you like first: the instrumentation patch (fragment/texel counters + per-stage timers), or straight to the recip_approx swap since it's five lines and we can see the checksum stay identical?
+
+---
+
+# Status — tier 1 done (2026-11-29)
+
+Measured on the T-Deck, 30 frames, castle grounds, 780 triangles/frame. Full
+detail and every A/B in `bench/RESULTS.md`.
+
+| res | before | after | fps now |
+|---|---|---|---|
+| 320x240 | 143.4 ms | **102.0 ms** | 9.71 |
+| 240x180 | 88.6 ms | **65.0 ms** | 15.15 |
+| 160x120 | 49.0 ms | **38.1 ms** | 25.57 |
+
+What each item actually gave:
+
+1. **Divide → `recip0.s`**: −10.7 ms (raster 75.9 → 65.2). Clean, checksum
+   unchanged. The A/B env is gone; `-DESP_SOFT_NO_RECIP` still puts the divide
+   back.
+2. **LUTs → `mul8`/`lerp8`**: no time change (the tables were dcache-hot) but
+   **−192 KB `.psram_bss`**. Worth keeping for the space and for removing a
+   per-fragment PSRAM dependency, not for speed.
+3. **DMA clear: rejected by measurement.** CPU streaming stores already run at
+   the bus limit (34.9 MB/s) and GDMA copies only reach 39.5 MB/s, with no
+   memset form — so a DMA clear doubles the traffic. Instead the clear and sky
+   fill are now counted: 21.4 ms/frame at 320x240, ~2/3 of the bus's capacity
+   for the bytes they touch. They also got *slower* with async scanout, because
+   conversion now competes for PSRAM.
+4. **Async scanout**: the push (10.1 ms convert + 31.3 ms SPI) is gone from the
+   frame — `wait` measures 8 µs. Costs one extra 300 KB framebuffer
+   (double buffering) and 2×150 KB staging.
+
+   A consequence worth knowing: **the SPI clock stopped mattering at 320x240.**
+   40 MHz now measures 103.6 ms against 102.0 at 80 MHz, because the transfer
+   is fully hidden behind the raster. 80 MHz is kept as headroom for when the
+   raster gets faster, not because it is worth 15 ms any more.
+
+Measured load, replacing the earlier estimates:
+
+- 88,796 fragments tested, 69,642 passing per frame → **1.28× overdraw**
+  (the feasibility estimate was 1.35×, so that held).
+- 19,934 texels/frame → only **22 % of fragments sample a texture**, and 3.5
+  fragments per texel. Texture work is *not* the bottleneck; z-test + colour
+  combine + stores are.
+- **179 cycles/fragment tested, 228 per shaded fragment** at 240 MHz.
+- PSRAM, measured: `write32` 34.9 MB/s, `memset` 34.9, `memcpy` 22.2,
+  GDMA copy 39.5.
+
+## What this changes in the plan
+
+- Tier 1 is closed. Tier 2 item 5 (**RGB565 end to end**) is now the clear
+  first choice: conversion doubled to 21.2 ms/frame purely from PSRAM
+  contention, and the framebuffer is the largest single stream. It removes that
+  pass and halves the clear + sky-fill traffic.
+- Item 7 (texture hot window) is demoted: at 22 % sampling and 64 KB of cache,
+  there is little to win. Item 6 (de-indirection) and item 8 (fixed point) are
+  where the 179 cycles/fragment are.
+- Item 9 (dual-core band split) is now cheaper to do than before, because the
+  scanout already owns core 0 and the remaining main-thread work is pure
+  shading.
+- Item 10 (internal RAM) gains: measured 61 KB internal free after the display
+  build, so a 160x120 z-buffer (38 KB) fits, a 240x180 one (84 KB) does not.
+- **Known cost of the overlap**: the same build without the panel runs the
+  raster in 64.3 ms instead of 66.2, the clear in 4.5 instead of 7.4 and the
+  sky fill in 8.8 instead of 14.0. ~10 ms/frame is PSRAM contention, and it is
+  the direct argument for item 5.
+
+## Next, in order
+
+1. RGB565 framebuffer (item 5) — removes 21.2 ms of contention and half the
+   clear traffic.
+2. De-indirect the inner loop (item 6), then fixed point (item 8).
+3. Then re-evaluate: at 240x180 with 1 and 2 the estimate is ~45-50 ms.
+
+---
+
+# Status — tier 2 item 5 done (2026-11-29)
+
+RGB565 end to end, and then one step further because the format change made it
+obvious. Measured on the T-Deck, 30 frames, same scene.
+
+| res | tier 1 | now | fps |
+|---|---|---|---|
+| 320x240 | 102.0 ms | **90.6 ms** | 10.90 |
+| 240x180 | 65.0 ms | **59.0 ms** | 16.68 |
+| 160x120 | 38.1 ms | **35.6 ms** | 27.29 |
+
+- **The framebuffer is RGB565.** The panel's own format, so nothing converts.
+  −5.0 ms at 320x240 (`-DESP_SOFT_ARGB8888`). The shading side actually got
+  **1.5 ms slower** — a blend has to unpack the stored 565 destination while
+  the ARGB path read the channels directly — and the win came entirely from
+  the bandwidth: sky fill 14.1 → 6.9 ms, conversion 21.3 → 14.4 ms.
+- **The staging copy is gone; the push DMAs the framebuffer.** −6.3 ms more
+  (`-DESP_DISPLAY_STAGE`), `conv` to 0 µs, and **300 KB of PSRAM freed**.
+  This was not in the plan; it only became visible once the framebuffer was
+  already in panel format and the copy was therefore moving exactly the bytes
+  it was about to send.
+- Pixel-identical to the old path: **0 of 76,800 pixels differ** between the
+  565 and ARGB builds (`tools/compare_frames.py`).
+
+## What this changes in the plan
+
+- The rasteriser is now **66.1 of 90.6 ms, 73 % of the frame**. The remaining
+  items are all about that number: item 6 (de-indirect) and item 8 (fixed
+  point). Nothing on the display or memory side is worth another flash cycle.
+- The plan predicted −15 ms from RGB565; the format change alone measured
+  **−5.0 ms**, and the direct push on top of it took the total to −11.4 ms. The
+  reason is in the table above: most of the predicted win was the conversion
+  pass, and the pass was already hidden behind the raster, so deleting it only
+  showed up as the *contention* it had been causing. That contention is
+  measurable and it is where the saving came from — clear+fill fell 21.4 → 10.3
+  ms across the two steps. The lesson for the remaining estimates in this file:
+  anything already overlapped on the other core is worth roughly what it costs
+  the main thread in bandwidth, not what it costs in wall time.
+- **Item 7 (texture hot window) stays demoted** and is now actively wrong to
+  pursue before item 6: the texcache is only read by 22 % of fragments.
+- **Item 10 (internal RAM) is now cheaper to reconsider**: the display build
+  frees 300 KB of staging, so 320x240's z-buffer (150 KB) is still too big, but
+  240x180's 84 KB is closer to fitting than the tier-1 note implied.
+- The overlap margin is the thing to watch now (`07-risk-register.md` R10): the
+  transfer reads the framebuffer, so the buffer must stay untouched for the
+  whole SPI transfer. At 320x240 that is 15.5 ms of 66 ms raster — fine; at
+  160x120 it is 4.3 ms of 19.6 ms — also fine, but it is the reason a faster
+  rasteriser eventually needs a third buffer or a band split.
+
+## Next, in order
+
+1. De-indirect the inner loop (item 6): fold `draw_fn` and
+   `cur_shader->combine` into the `rast_fn_N` variants. 178 cycles/fragment is
+   the whole remaining budget, and two indirect calls sit inside it.
+2. Fixed point (item 8) on top of that, in the q16.16 form
+   `03-renderer-spec.md` §4 already specifies. The RGB565 store is now a
+   three-shift pack, which is exactly what the fixed-point loop wants to emit.
+3. Then re-evaluate 240x180 vs 320x240 against `00-decisions.md` D3. At
+   240x180 the raster is 39.3 ms of 59.0; item 6 + 8 have to halve it before
+   30 fps is on the table at 320x240.
+
+> **All the numbers above are the castle-grounds attract mode at frame 30.**
+> A free run (`-e tdeck-soft-run`) shows that is the cheapest scene in the
+> game: the same build measures 90–102 ms of raster by frame 150 in the *same*
+> scene, and 160–280 ms once the title screen's Mario head starts drawing.
+> Two consequences for this plan:
+>
+> - Frame 30 is warm-up. Treat every headline figure here as a lower bound and
+>   leave headroom in budget arguments.
+> - D3 (resolution) should be re-taken on a heavier scene before it is frozen.
+>   It does not change the priority order — items 6 and 8 are wins in every
+>   scene — but it could change the answer.
+>
+> `07-risk-register.md` R16 has the measured curve. The free run is also what
+> found the Goddard cache-fault crash (R14), which the 30-frame window cannot
+> reach; use it before calling any change to `tools/sm64_ld.py` done.
+
+---
+
+# Status — tier 2 item 6 done (2026-11-29)
+
+De-indirect the inner loop. Measured on the T-Deck, 30 frames, same scene.
+
+| res | item 5 | now | fps |
+|---|---|---|---|
+| 320x240 | 90.6 ms | **66.7 ms** | 15.0 |
+| 240x180 | 59.0 ms | **45.5 ms** | 22.0 |
+| 160x120 | 35.6 ms | **29.9 ms** | 33.5 |
+
+- **The rasteriser fell 66.5 -> 41.7 ms at 320x240 (-37 %)**, 179 -> 112
+  cycles/fragment, and the image is bit-identical (0 of 76,800 pixels differ
+  against the generic build). `-DESP_SOFT_NO_SPEC` is the A/B switch.
+- The cost was not the two `callx8` per fragment. It was the float
+  register spills around them: the compiler cannot know a function reached by
+  pointer does not touch the 14 live interpolation registers, so it saves and
+  reloads them. Inlining the combiner and the plotter into the scanline loop
+  removed both the calls and the spills.
+- **The set of instantiations is measured.** `-DESP_SOFT_CENSUS` showed 26
+  shader programs created and **3 drawing** at frame 30; the table is all 26 x
+  two z_write states = 36 compile-time variants. This matters because the
+  instantiations are compile-time, so the *complete* created set is the input,
+  not the set one scene uses.
+- **A transcription bug in that table passed every test except the free run.**
+  `CID_TEX_RGB_RGB` was mapped to `combine_tex_tex_rgba`, which samples texture
+  unit 1; the shader only selects unit 0, so the free run panicked at the title
+  screen while the 30-frame benchmark produced a bit-identical image. The table
+  is now an X-macro over one `COMBINE_LIST` so a CID and its function cannot
+  drift apart. `08-testing-and-debug.md` §5.ac has the procedure.
+
+## What this changes in the plan
+
+- **Item 8 (fixed point) is the whole remainder.** 112 cycles/fragment with no
+  calls left in the loop is roughly what float arithmetic costs on this core.
+  The plan's ordering (items 1, 2, 6 before 8) is now satisfied: do item 8.
+- **The remaining per-fragment cost is the texture sampler**, still a `callx8`
+  through `tex->sample`. Folding the sampler into the same specialisation is
+  the natural follow-on, but the wrap mode is draw-time state like z_write, so
+  it multiplies the instantiation count. Item 7 (hot window) stays demoted: the
+  *call* is the interesting part, not the cache. *(Done 2026-11-30 by inlining
+  the sampler instead of multiplying the table; see below.)*
+- The title-screen scene is 73.9 ms of raster against 41.7 at frame 30 - 1.8x -
+  so D3 (resolution) should still be re-taken on it.
+- At 240x180, 45.5 ms is 22 fps. The plan's "30 fps at 240x180" needs item 8 or
+  the dual-core band split (item 9), and the band split is now the cheaper of
+  the two: the raster is 25.5 ms, which would fit comfortably in half a frame
+  if the display push already owns the other core.
+
+---
+
+# Status — item 6 in Bob-omb Battlefield, and the inline sampler (2026-11-30)
+
+Direct boot (`-DSM64_BOOT_LEVEL=LEVEL_BOB`) made a real level the cheap
+benchmark, so item 6 was re-checked and finished there.
+
+- **Coverage:** BOB creates 18 distinct `(nprops, combiner, plotter)` triples
+  and all 18 are already in the table. Over 600 frames: 51 027 specialised
+  binds, **0 generic**. The title-screen census was sufficient; no rows added.
+- **Item 6 A/B in BOB:** raster 240.5 -> **196.0 ms** (-18 %), engine 283.1 ->
+  **239.2 ms**, cycles/fragment 262 -> 213, checksum `5b1965b5` both ways. The
+  relative gain is smaller than the title screen's -37 % because BOB spends
+  ~43 ms/frame outside the rasteriser; the title screen spends ~25 ms.
+- **The sampler was the remaining call.** 204 344 of 219 949 fragments per frame
+  are textured (93 %), against 22 % on the title screen. The measured wrap-mode
+  split is repeat/repeat 43 %, clamp/clamp 36 %, mirror/mirror 13 %, rest 0.6 %,
+  so this is a three-mode problem, not nine.
+- **Change:** `tex_sample_inline()` inlines the coordinate scale, the per-axis
+  wrap switch and the texel load into each combiner. The old call through
+  `tex->sample` remains behind `-DESP_SOFT_NO_INLINE_SAMPLER` (same-tree A/B).
+- **Measured:** raster 196.0 -> **170.3 ms** (-13 %), cycles/fragment 213 -> 185,
+  engine 239.2 -> **213.4 ms**, checksum unchanged. The A/B build reproduces
+  196.05 ms, so this is the change and not board drift.
+- **It only works because of item 6:** with generic loops the inline sampler
+  changes nothing (240.5 -> 241.0 ms). Entered through a pointer, the combiner
+  still spills the interpolants; the same register-lifetime effect as item 6.
+- **Disassembly:** `rast_s11_cCID_TEX_FOG_RGBA_f2` (90 878 fragments/frame) goes
+  from 8 `callx8` to 4; the four left are `__divsf3` in triangle setup, none in
+  the inner loop.
+- **Correctness:** 0 of 76 800 pixels differ against the no-inline build
+  (`tdeck-soft-dump` + `tools/compare_frames.py`), and the title-screen
+  references moved with the same checksums: 320×240 66.7 -> **64.3 ms**
+  (`23795095`), 240×180 45.5 -> **44.4 ms** (`1411a231`), 160×120 29.9 ->
+  **29.5 ms** (`08e53f8f`).
+- Free run: `tdeck-soft-run` + `LEVEL_BOB` reached frame 1290 clean.
+
+## What this changes in the plan
+
+- Item 8 (fixed point) is now the only large per-fragment item, and the
+  `__divsf3` in triangle setup belongs to the same rewrite.
+- The wrap switch could be removed by keying the instantiation on wrap mode
+  (three modes cover 92 %), but the measured win came from removing the call.
+  Leave it unless item 8 leaves fragments dominated by wrap math.
+- D3 should be re-taken on BOB rather than the title screen: BOB is 3.6x the
+  frame-30 raster and texture-dominated.
+- Item 7 (hot window) stays demoted; item 9 (band split) is still the cheaper
+  route to 30 fps than item 8 alone.
+
+# Status — the raster split before item 8 (2026-11-30)
+
+Before starting the Q16.16 rewrite, the raster was split by measurement, using
+two temporary switches: `-DESP_SOFT_TEX_DUMMY` (whole texture path removed,
+`=2` keeps the coordinate math) and `-DESP_SOFT_NO_PLOT` (framebuffer store
+removed, z-test untouched). `bench/RESULTS.md` has the four-corner table.
+
+BOB, 320×240, 30 frames, 170.3 ms raster, 185 cycles/fragment:
+
+| bucket | ms | share | fixed point helps? |
+|---|---|---|---|
+| interpolation + combiner + z-test | 71.8 | 42 % | yes |
+| texture: coordinate scale + wrap | 34.4 | 20 % | yes |
+| texture: texel-dependent arithmetic | 12.3 | 7 % | partly |
+| texture: address + cache read | 9.5 | 6 % | a little |
+| framebuffer read/blend/pack/store | 47.3 | 28 % | **no** |
+| interaction | −5.0 | −3 % | |
+
+- **The texel load is 9.5 ms of 170 (5.6 %).** The texture cost is the float
+  coordinate math in front of the load, not the memory. Packing the texcache to
+  a 16-bit texel format (still suggested by `03-renderer-spec.md` §6.1) would
+  chase 5 %; it is not worth doing before fixed point, if at all.
+- **Item 8 touches 69 % of the raster**, so it is still the largest lever, but
+  the floor is ≈57 ms raster / ≈100 ms frame at 320×240 — about 10 fps — with a
+  perfect rewrite. 30 fps at 320×240 is not reachable by item 8, or by any
+  raster-only work.
+- **The 47 ms pixel store is new information.** All three buffers (two
+  framebuffers, one z-buffer, 150 KB each) are `MALLOC_CAP_SPIRAM`, so this is
+  PSRAM read-modify-write. It deserves an item next to fixed point rather than
+  being discovered afterwards.
+
+## Next, in order
+
+1. Fixed point (item 8) in the q16.16 form `03-renderer-spec.md` §4/§5
+   specifies. There are no per-fragment calls left; `__divsf3` in setup is part
+   of the same change. Expect it to attack 118 of the 170 ms.
+2. Framebuffer traffic, the other measured half: the 47 ms read-modify-write.
+   First candidate is moving the z-buffer (150 KB) to internal SRAM — it is a
+   read *and* a write per fragment and is no longer needed by the display path;
+   measure before believing, the internal heap may not allow it alongside two
+   PSRAM framebuffers.
+3. Re-evaluate 240x180 vs 320x240 (D3) on BOB, now that BOB boots directly and
+   the split above is known.
+4. Item 9 (dual-core band split) if 30 fps at 320x240 is still the goal; the
+   raster would need to be ≈66 ms to fit two per frame, and the measured floor
+   for perfect fixed point is 57.
+
+---

@@ -1,0 +1,403 @@
+
+# 00 — Open decisions and their current answers
+
+Questions that need a decision, with the current recommendation and what would
+change it. Update this as you learn things; it is the fastest way to onboard
+someone (or yourself in three months).
+
+---
+
+## D1 — Base repo: DOS fork or PC port?
+
+**Recommendation: the PC port** (`sm64-port` with `TARGET_DOS=0`, or upstream
+`n64decomp/sm64` plus the PC layer).
+
+The DOS fork adds Allegro, DJGPP-specific memory handling, VGA palettes,
+FXMesa/OSMesa, and a `NO_SEGMENTED_MEMORY` level-loading path that differs from
+the well-tested PC one. None of it helps. The PC port's `gfx_pc.c` is the same
+code and its `ENABLE_SOFTRAST` path is what the feasibility study built and ran.
+
+**Would change if:** the DOS fork turns out to have a materially faster
+software renderer (it did not, per profiling — it is ~130 instr/fragment).
+
+---
+
+## D2 — Build system: PlatformIO/Arduino or ESP-IDF?
+
+**Recommendation: PlatformIO for phases 0–2, migrate to ESP-IDF from phase 3.**
+
+The benchmark harness wants to be quick to iterate and reuse `tdeck-3d`'s
+LovyanGFX setup. The rasteriser wants precise IRAM placement, linker fragments
+and `esp_partition` control, where IDF is cleaner and has no Arduino task
+quirks.
+
+**Would change if:** Arduino's task priorities cause audio starvation (they
+can, because `loopTask` runs at prio 1). If so, migrate earlier.
+
+---
+
+## D3 — Target resolution?
+
+**Recommendation: decided (2026-11-29). Ship at 240×180; 160×120 is the
+fallback, 320×240 stays an aspiration.**
+
+Measured on the T-Deck with the DOS rasteriser and the panel. **Latest**
+(tier 2 items 5 and 6 done, `bench/RESULTS.md`): 320×240 15.0 fps, 240×180
+22.0 fps, 160×120 33.5 fps.
+
+| Res | frame | raster | SPI (hidden) | clear+fill | fps |
+|---|---|---|---|---|---|
+| 320×240 | 66.7 ms | 41.7 | 15.5 | 10.3 | 15.0 |
+| 240×180 | 45.5 ms | 25.5 | 9.2 | 5.9 | 22.0 |
+| 160×120 | 29.9 ms | 13.4 | 4.3 | 2.4 | 33.5 |
+
+For comparison, the same table at the point this decision was first written
+(after tier 1 + RGB565, before de-indirection): 90.6 / 59.0 / 35.6 ms, and the
+first pre-optimisation figures were 143.4 / 88.6 / 49.0.
+
+The rasteriser is **63 % of the frame at 320×240** and there is no conversion
+pass at all: the framebuffer is RGB565 and is pushed directly.
+
+Two corrections to the original estimate below:
+
+- **The display cost is not a constant offset.** The panel receives 320×240
+  worth of pixels once a lower-res framebuffer is scaled for the screen, so
+  240×180 and 160×120 win on raster and clear traffic, not on SPI
+  (`04-platform-spec.md` §1.3).
+- **The scanout is entirely off the critical path.** Its size matters less
+  than the `clear+fill` column, which is PSRAM the main thread competes with.
+  RGB565 cut that column in half (21.4 → 10.3 ms at 320×240).
+
+> **2026-11-30: 160×120 is now a full-panel mode.** `tdeck-soft-160x2` renders
+> 160×120 and repeats each pixel into a 2×2 block, so the whole panel is used
+> (integer scale, unlike 240×180's 4:3). In BOB it runs at 10.9 fps against 4.7
+> at 320×240, with 52 ms of the 92 ms frame in the rasteriser; the game logic
+> outside the rasteriser is 40 ms at either resolution, which is why the frame
+> ratio is 2.3× and not 4×. `bench/RESULTS.md`, same date.
+
+**Would change if:** item 8 (fixed point) or item 9 (dual-core band split)
+lands where `optimization_plan.md` predicts. 240×180 is at 22 fps now; 30 fps
+needs about another 40 % off the raster, which one of those two should give.
+Note also that frame 30 is the cheapest scene in the game — the title screen
+is 1.8× the raster — so this table is a lower bound and the decision should be
+re-taken on that scene before it is frozen.
+
+---
+
+## D4 — Fixed point or float in the rasteriser?
+
+**Recommendation: Q16.16 fixed point for all per-pixel work; float above the
+`draw_triangles()` seam.**
+
+The S3 has an FPU, so float is not catastrophic, but fixed point gives
+deterministic comparisons, uses the 32-bit MACs better, and avoids the
+`__divsf3`/`__eqsf2` style library calls that `-ffast-math` does not remove.
+Jet already demonstrates it works well here.
+
+**Measured support for this (2026-11-29), and a correction.** The inner loop
+did call `1.f / p[3]` per fragment, and replacing it with `recip0.s` + two
+Newton steps cut the 320×240 raster from **75.9 to 65.2 ms** — so the float
+divide really was 10.7 ms, 14 % of the raster. But it was **not** the ~255-cycle
+`__divsf3` of the earlier estimate: 10.7 ms over 88,796 fragments is ~29
+cycles/fragment, which is libgcc's software divsf3 being far better than that.
+The earlier "~255 cycles" figure came from the emulator and is wrong by an
+order of magnitude; discount D4's motivation accordingly.
+
+What remains is still a strong case, but for different reasons: measured **178
+cycles per fragment tested** with only 22 % of fragments sampling a texture, so
+the cost is z-test, colour combine and stores, not divides. Float compares
+already compile to `__eqsf2`-free inline code in the hot loop, so the win has
+to come from the 32-bit MACs and from getting the interpolants into registers —
+i.e. from structure, not from removing library calls. Fixed point is still the
+recommended end state, but it is a tier-2 item now, not the headline one.
+
+**Updated after RGB565 (2026-11-29).** The RGB565 store did not change the
+cycles/fragment (179 → 178) and cost the raster 1.5 ms, because a blend has to
+unpack the stored 565 destination. So the store is now three shifts and a
+16-bit write, and the remaining cost is unchanged in character: two indirect
+calls (`draw_fn`, `cur_shader->combine`) and float interpolant updates. That
+makes item 6 the prerequisite — folding the combiner into the `rast_fn_N`
+variants is what lets a fixed-point loop keep its interpolants in registers
+instead of a `float p[nprops]` array in PSRAM-backed stack.
+
+**Would change if:** the fixed-point conversion proves bug-prone in setup
+(it is not — it is per-triangle, 800 times a frame, easy to unit test). The
+interpolant format is the part that carries precision risk, and the reference
+gate for it already exists: `tools/compare_frames.py` compares two builds'
+pixels exactly (0/76,800 after RGB565), so a fixed-point build can be held to
+the same standard rather than to "looks about right".
+
+---
+
+## D5 — Audio on its own core, or folded in?
+
+**Recommendation: own core (core 0) at top priority, until measured.**
+
+Correctness first: a missed audio deadline is audible, a missed frame is not.
+Fold it into core 1 only if the phase-2 benchmark shows it is < 2 ms/frame,
+in which case the whole second core becomes available for rasterisation.
+
+---
+
+## D6 — Keep `gfx_pc.c` or rewrite the display-list interpreter too?
+
+**Recommendation: keep it.**
+
+It is 1 865 lines, handles matrix stacks, lighting, near-plane clipping, the
+combiner selection and the VBO assembly. It measured ~0.66 M instructions/frame
+(0.7 % of the raster cost). Rewriting it would be weeks of work for < 1 % of
+frame time and a large correctness risk.
+
+**Would change if:** its float transform becomes a measurable cost on Xtensa
+(it should not at ~1 000 verts/frame). Measure in phase 3 before touching it.
+
+---
+
+## D7 — Assets linked into the app, or a separate flash partition?
+
+**Recommendation: separate `.assets` output section placed at the partition
+offset, flashed separately, read through the flash cache.**
+
+Avoids `esp_partition_mmap` plumbing, avoids OTA bloat, keeps the app image
+~1.2 MB. See `05-memory-and-flash.md` §3.2.
+
+**Would change if:** you want OTA updates, in which case the assets belong in
+the app image (and the image is 8 MB, which is fine for a 16 MB part with one
+OTA slot).
+
+---
+
+## D8 — Save to NVS, LittleFS, or SD?
+
+**Original recommendation here: LittleFS, on the grounds that NVS is
+wear-unfriendly for frequent writes. Implemented instead: NVS.**
+
+Reality turned out to differ from the estimate, and NVS is the better fit for
+this size of data:
+
+- The whole save is **512 bytes**, one blob. LittleFS on a 1 MB partition
+  spends a filesystem's worth of code and mount time to store half a kilobyte.
+- Wear is not actually a problem at this size. The game writes on a star or a
+  door, not per frame, and NVS's page-level wear levelling across a 16 KB
+  partition is far more than enough for a handheld's lifetime.
+- NVS needs no filesystem, so it cannot fail to mount, which removes the
+  failure mode the SD option was rejected for.
+
+Measured: the image loads with one `nvs_get_blob` at boot (before the first
+frame, so it does not appear in the benchmark) and the 30-frame checksum is
+unchanged. See `esp_save.c` and `08-testing-and-debug.md` §5.ab.
+
+Note this is the *save* decision. If a config file arrives later
+(`04-platform-spec.md`), that is still an open question — it is larger, edited
+by hand, and a different access pattern.
+
+---
+
+## D9 — Bilinear texture filtering?
+
+**Recommendation: no. Nearest only.**
+
+4× the texture fetches for a look SM64 never had (the N64 had only a 3-point
+filter on some textures). The DOS port already recommends disabling it.
+
+---
+
+## D10 — Disable the skybox?
+
+**Recommendation: yes by default, with a solid or gradient background.**
+
+It is a large fill cost, and its visual contribution at 240×180 is small. The
+car demo's cyclorama gradient is the model. Make it configurable so you can see
+what you are losing.
+
+---
+
+## D11 — Frameskip strategy?
+
+**Recommendation: skip the *render*, never the *logic*.**
+
+SM64's physics and animation are tied to a 30 Hz tick; skipping logic changes
+gameplay (and breaks the determinism test). Render every other frame if needed.
+The port's `configFrameskip` already exists; on this hardware it should also
+skip the scanout, i.e. don't push a frame you didn't render.
+
+**Measured consequence (2026-11-29).** Rendering every other frame does *not*
+halve the frame time, because the 30 Hz logic tick still has to run: at 320×240
+the floor is the 26.4 ms engine + 31.3 ms SPI = 57.7 ms even if the rasteriser
+were free and the push still happened. Skipping the scanout too is what makes
+frameskip work, and only if the panel keeps the last frame (ST7789 does).
+
+---
+
+## D12 — Which device drives the stick, and which drives the camera?
+
+**Decision: keyboard drives buttons *and* the stick (WASD); the trackball
+drives the four C buttons.**
+
+This is the reverse of the original plan, which followed the console mental
+model (trackball = analog stick). The console model is wrong here for a
+physical reason: a trackball emits an **impulse** — a flick and then nothing —
+while SM64's movement wants a **sustained deflection**, so a trackball stick
+means the player must keep flicking to keep walking. WASD held down *is* a
+sustained deflection, and it is exactly a D-pad with working diagonals, which
+SM64 plays fine on.
+
+SM64's camera, meanwhile, already consumes four discrete C-button presses with
+its own hold-and-repeat logic in `camera.c`. A trackball pulse maps onto that
+directly, so the camera benefits from the impulse input instead of fighting it.
+
+**Cost:** 0.5 ms of a 90.8 ms frame (0.6 %), measured A/B, checksum unchanged.
+Polling runs at 50 Hz on core 0 *below* the scanout task: on core 1 it cost
+2.1 ms/frame by stealing CPU from the rasteriser (`bench/RESULTS.md`).
+
+**Would change if:** a proportional camera turns out to matter more than
+discrete steps. The change is local to `s_c_hold_frames` in
+`src/platform/esp_input.c` — scale the hold by recent pulse rate.
+
+---
+
+## D13 — Ship without audio if needed?
+
+**Recommendation: yes, that is a legitimate shipped state.**
+
+`enable_sound=false` works in the port today. The game is fully playable
+silent. Do not let audio block a graphics milestone.
+
+---
+
+## D14 — Use the ESP32 emulator (esp-emu)?
+
+**Recommendation: yes, for functional work only — never for timings.**
+
+It boots the real `merged.bin` through the real ROM, renders the actual ST7789
+stream to a PNG on the host, captures I2S to a WAV, and gives working GDB on
+both cores with symbolised crash backtraces. That makes phases 4, 5a and 6
+(display, audio plumbing, storage) developable without a board, and turns the
+visual-regression loop into a file diff.
+
+It is **not** a performance model. Measured: it charges a float divide ~36
+cycles against a real ~255 (a 7× understatement of the project's single most
+important optimisation), integer divide 3 cycles against a real 4–8, models
+PSRAM reads as exactly as fast as internal SRAM, and executes the two cores in
+series so parallel work takes 2× as long rather than 0.5×. Every *direction*
+is right and every *magnitude* is wrong, so phase 2 and every number in
+`bench/RESULTS.md` must come from the board.
+
+The one exception found later (2026-11-29): **SPI scanout** is within ~20 % of
+the board, because the hardware is wire-bound at `pixels × 16 / clock` and the
+emulator models the clock proportionally. Treat its push times as a rough
+budget; everything compute-bound is still unusable.
+
+**Would change if:** a future release models per-instruction timing, cache
+hierarchy and parallel harts. Watch the release notes; the emulator is
+actively developed and this verdict is version-specific (tested on 1.3.0).
+
+---
+
+## D15 — Skip the intro cutscene with a pre-seeded save file, not a code patch?
+
+**Decision: yes. `esp_save.c` plants a minimal valid file A at first boot, and
+the game skips the intro on its own.**
+
+The intro is not a skippable script. It is a Mario action (`ACT_INTRO_CUTSCENE`)
+selected in `init_level()` by exactly one condition — whether save file A
+exists. So "the intro plays" and "file A is empty" are the same fact in this
+codebase. Writing a valid file A therefore skips it with **no change to the
+decompilation at all**, which keeps the "decomp stays unmodified" rule intact
+and survives upstream merges.
+
+The seam is a deliberate one in the game's design, too: the intro is the
+"first time on this cartridge" sequence, and the game already has a concept of
+a file that exists but has never been played.
+
+**What is planted:** the file-exists flag and the four cap flags, nothing else.
+No stars, no coin scores, no unlocked doors — so the castle is closed and the
+first star is genuinely the first star. Files B/C/D are left empty and still
+show "NEW".
+
+**Implementation constraints** (each one cost time when missed; see
+`08-testing-and-debug.md` §5.ab):
+
+- The block must carry the game's signature, or `save_file_load_all()` erases
+  it at boot. The game sums `size - 2` bytes *including* the magic, so the
+  magic must be written before the sum.
+- EEPROM addressing is in 8-byte units with partial transfers. Supporting only
+  whole-image reads/writes makes every save return -1 while boot reads work.
+- Seed only when the image is blank, or a real save is overwritten each boot.
+
+**Also in this change:** saves now persist. The backend moved from a static
+array (lost on reset) to NVS, which this partition table already reserves
+(0x9000, 16 KB) — the image is 512 bytes, so size was never the issue.
+
+**Cost:** none measurable. NVS reads are one 512-byte blob read at boot, before
+the first frame; the 30-frame checksum is unchanged at `23795095`.
+
+**Would change if:** the intro turns out to matter for testing it. It is one
+`-D` away — remove `-DSM64_FAKE_SAVE_FILE` and erase NVS, and the intro is
+back. That also makes the flag reversible for the case where a future change
+needs to exercise the intro path.
+
+---
+
+## D16 — How to skip the intro, title and file select for development?
+
+**Decided (2026-11-30): a compile-time level id, `-DSM64_BOOT_LEVEL=LEVEL_*`,
+implemented by replacing the entry script in the platform layer.**
+
+The file select is the slowest part of the edit/test cycle: every run costs the
+splash, the Mario head and several button presses before a frame can be looked
+at. The flag replaces `levels/entry.c` with a script that jumps to
+`level_main_scripts_entry` (the shared preload) with the level register set,
+and uses the game's debug level-select state so the menu script exits
+immediately. It is the route the debug stage-select screen already takes, so no
+new game-side mechanism is invented.
+
+Measured: Bob-omb Battlefield at 239.0 ms engine / 195.8 ms raster per frame
+over 30 frames; the flag-off build still reproduces the title-screen checksum
+`23795095` exactly.
+
+**Alternatives rejected:**
+- **Patch `levels/entry.c`** — the decomp tree stays unmodified; that is a
+  standing rule, and rebasing on upstream has to stay clean.
+- **Copy the 45-model preload into the platform file** — it works, but it is 50
+  lines of upstream data that would silently rot when the model set changes.
+  Jumping into the existing script avoids that.
+- **Synthetic controller input through the title/file select** — timing-
+  dependent, and it would still cost the splash screen's fixed frames.
+- **A runtime setting / NVS key** — the point is a build you can flash without
+  touching storage; a compile-time value is also the only thing that can select
+  a level before the first frame.
+
+**Caveats recorded:** debug level-select mode stays on (pause → exit goes to
+stage select), act 1 only, `LEVEL_UNKNOWN_*` are stubs, and it pairs with
+`SM64_FAKE_SAVE_FILE` for a valid file. Implementation and usage are in
+`src/platform/esp_boot_level.c` and `08-testing-and-debug.md` §5.ad.
+
+**Would change if:** level work turns into a workflow that needs a different
+act or a checkpoint. Then the flag grows an act number (or a spawn node), not a
+new mechanism.
+
+---
+
+## Open questions I could not answer offline
+
+1. **Does an ESP32-S3 SM64 port already exist?** A forum post claims an
+   "ESP32 S3 port by Vegueta1". GitHub search returns zero results for
+   `sm64 esp32` and user `Vegueta1` has no public SM64 repo. **Unverified.**
+   If it exists it is the single most valuable reference; worth another look
+   before starting phase 3.
+2. **What drives the speaker on this T-Deck revision?** The documentation lists
+   an ES7210 (an ADC/microphone codec), not a DAC/amp. The `I2SPlay` example
+   works, so *something* is on `DOUT`. Verify physically in phase 5 — or
+   earlier, with the example, since it affects scope.
+3. **Actual `create_next_audio_buffer` cost on the S3.** Still unmeasured: the
+   engine's non-raster time is 26.4 ms/frame at 320×240 (measured, T-Deck), but
+   that figure includes display-list interpretation, vertex transform, the
+   DOS `gfx_pc.c` clipping and audio synthesis, and they have not been separated.
+   It is the largest unknown left in the frame budget.
+4. **Whether `gfx_pc.c`'s near-plane clip path or the rasteriser's is the slow
+   one.** Your DOS-port note about 95 ms/frame for a floor quad may be the
+   *fan generation* in `gfx_pc.c` or the rasteriser's own clipping. Phase 3
+   profiling distinguishes them, and the fix differs.
+5. **Per-level peak memory.** Only measurable once levels load on-device
+   (phase 8), but instrument from phase 7.

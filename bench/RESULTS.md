@@ -1,0 +1,1157 @@
+# Benchmark results
+
+Append a section per measurement run. This file is the project's memory: every
+"why did we pick 240x180?" question should be answerable from here.
+
+> **Env names in this file are historical.** The A/B envs that produced each
+> comparison (`tdeck-soft-recip`, `tdeck-soft-argb`, `tdeck-soft-stage`,
+> `tdeck-soft-40`, `tdeck-soft-80`, `devkit-soft*`) have since been removed from
+> `platformio.ini`, and the two `-dump` reference builds have been reduced to
+> `tdeck-soft-dump`. The `-DESP_*` switches they used are still in the sources,
+> so any of them can be recreated by adding one `-D` to a temporary env if a
+> number ever needs re-taking.
+
+> **Every number in this file must come from the board.** `esp-emu` gets every
+> direction right and every magnitude wrong: float divide ~36 cycles (real
+> ~255), integer divide 3 (real 4–8), PSRAM as fast as internal SRAM, and the
+> two cores in series rather than parallel. Its timings are biased against the
+> fixed-point rewrite, the internal-RAM texture window and the dual-core band
+> split — i.e. against the whole design. It is fine to use the emulator to
+> *build* the harness or to capture frames; it is not a source of performance
+> figures. See `09-emulator.md` §3.
+
+---
+
+## 2026-11-30  Tier 2 item 6 re-run in Bob-omb Battlefield, and the texture sampler
+
+Item 6 (instantiate the scanline loop per property/combiner/plotter triple) was
+built and measured on the title screen. The direct-boot flag
+(`-DSM64_BOOT_LEVEL`) makes a real level the cheaper benchmark, so this reruns
+the A/B on Bob-omb Battlefield and finishes the piece item 6 left in the loop:
+the texture sampler.
+
+### Does the table cover BOB?
+
+`-DESP_SOFT_CENSUS` at frame 30 creates 26 programs, 18 distinct
+`(nprops, combiner, plotter)` triples, **all 18 already in the table**:
+`binds: specialised=2789 generic=0`. A 600-frame run (`-DSM64_FRAMES=600`)
+creates the same 18 triples and binds 51 027 times with **0 generic**. Nothing
+in BOB needs a new instantiation; the title-screen census was sufficient.
+
+BOB is the right scene for the next step for a different reason: **204 344 of
+219 949 fragments per frame (93 %) are textured**, versus 22 % on the title
+screen. That makes the one remaining indirect call (`tex->sample`) the dominant
+per-fragment call.
+
+### The sampler's wrap modes, measured
+
+The census now counts fragments by the active texture's wrap mode
+(`[census] sample rr-* frag=...`):
+
+| mode (x/y) | fragments/frame | share |
+|---|---|---|
+| repeat / repeat | 95 267 | 43 % |
+| clamp / clamp | 79 040 | 36 % |
+| mirror / mirror | 28 660 | 13 % |
+| clamp / repeat | 1 376 | 0.6 % |
+| none (untextured) | 15 605 | 7 % |
+
+Three modes cover 92 % of textured fragments. The sampler is not a nine-way
+problem in this level.
+
+### Change
+
+`tex_sample_inline()` replaces the call through `tex->sample` inside every
+combiner: texture coordinates, a switch on the per-axis wrap mode, and the
+texel load, all inlined. The wrap mode is fixed for the draw call, so the
+switch predicts perfectly; inlining is what lets the compiler keep the
+interpolated properties in registers across the sample. The old path is kept
+behind `-DESP_SOFT_NO_INLINE_SAMPLER` for a same-tree A/B.
+
+The per-axis mode is stored in `struct Texture` (`wrap_mode_x/y`), derived from
+the RDP tile's cms/cmt in `gfx_soft_set_sampler_parameters()`. The census also
+records each program's mode (`smp=` in `[census]` lines).
+
+### Measured (320×240, 30 frames, BOB, no input during the run)
+
+Two switches that interact, so a 2×2 is the honest picture:
+
+| raster/frame | generic loops | specialised loops |
+|---|---|---|
+| pointer sampler (`tex->sample`) | 240.5 ms | 196.0 ms |
+| inline sampler | 241.0 ms | **170.3 ms** |
+
+The rest of the numbers for the three cells that matter:
+
+| | generic + pointer | specialised + pointer | specialised + inline |
+|---|---|---|---|
+| engine/frame | 283.1 ms | 239.2 ms | **213.4 ms** |
+| cycles/fragment | 262 | 213 | **185** |
+| tris/frame | 1047 | 1047 | 1047 |
+| fragments/frame | 219 949 | 219 949 | 219 949 |
+| checksum | `5b1965b5` | `5b1965b5` | `5b1965b5` |
+
+- Item 6 on BOB, with the sampler unchanged: −44.5 ms raster (−18 %). Smaller
+  than the title screen's −37 % because BOB spends ~43 ms/frame outside the
+  rasteriser (objects, physics), against ~25 ms on the title screen.
+- Inline sampler, specialised build: −25.7 ms raster on top (−13 %), cycles
+  213 → 185.
+- **The sampler inline buys nothing in the generic build** (241.0 vs 240.5 ms,
+  i.e. noise). That is the same effect item 6 found: the win is not the call
+  itself but the register lifetime across it. Inside a combiner that is still
+  entered through a pointer, the outer call still forces the spill, and the
+  per-fragment wrap switch just replaces the call cost. Item 6 is the
+  prerequisite, not an independent change.
+- Same-tree A/B: `-DESP_SOFT_NO_INLINE_SAMPLER` on the new source reproduces
+  196.05 ms raster / 213 cycles and the same checksum, so the gain is the
+  sampler change and not board drift.
+- Disassembly of `rast_s11_cCID_TEX_FOG_RGBA_f2` (the 90 878-fragment shader):
+  8 `callx8` before (4 sampler calls + 4 `__divsf3` in triangle setup), 4 after
+  — all remaining ones are `__divsf3`, none per-fragment.
+
+### Correctness
+
+- **0 of 76 800 pixels differ** between the inline-sampler and
+  `-DESP_SOFT_NO_INLINE_SAMPLER` builds in BOB (`tdeck-soft-dump` both ways,
+  `tools/compare_frames.py`: max channel delta 0).
+- The standard title-screen references were re-taken because the inline sampler
+  also touches those fragments (22 % textured):
+
+| title screen, 30 frames | engine/frame | raster/frame | checksum |
+|---|---|---|---|
+| 320×240 | 64.28 ms | 39.29 ms | `23795095` |
+| 240×180 | 44.39 ms | 24.22 ms | `1411a231` |
+| 160×120 | 29.48 ms | 12.99 ms | `08e53f8f` |
+
+  All three checksums are unchanged, and the previous row for 320×240 was
+  66.7 ms / 41.7 ms, so the sampler was worth ~2.4 ms even on the sparse-
+  texture title screen.
+- `tdeck-soft-run` + `LEVEL_BOB` reached **frame 1290** with no panic
+  (`bench` free-run gate).
+
+### A trap for this benchmark: input changes the checksum
+
+An earlier generic run reported `5eb20947` and 1067 triangles against the
+specialised run's `5b1965b5`/1047. That was not the rasteriser: a keypress had
+started a jump, which changes Mario's animation and therefore the submitted
+triangle count. Two back-to-back runs of the *same* image, hands off the board,
+reproduce tris 1047 and `5b1965b5` exactly. Take timing A/Bs without touching
+the keyboard, or the scene is not comparable.
+
+### What is left
+
+- **Item 8 (fixed point)** is still the remainder: 185 cycles/fragment, with no
+  per-fragment calls left and 93 % of fragments now doing an inlined
+  wrap + PSRAM texel load. `__divsf3` in triangle setup is also visible in the
+  disassembly and belongs to the same rewrite.
+- The sampler switch could be removed entirely by keying the instantiation on
+  the wrap mode too (three modes cover 92 %), but the measured win here is from
+  removing the call; the switch is the cheap part. Revisit only if item 8
+  leaves fragments dominated by wrap math.
+
+---
+
+## 2026-11-29  Tier 2 item 6: de-indirect the inner loop
+
+The rasteriser was 66.5 of 91.5 ms of the frame (73 %), at 179 cycles/fragment.
+The per-fragment loop made two calls through memory - `cur_shader->combine()` and
+`draw_fn()` - and the cost was not the calls themselves. The disassembly showed
+the compiler spilling and reloading the ~14 live float interpolation registers
+around each one, because from the outside a leaf function reached by pointer
+might touch all of them.
+
+**The fix: instantiate the scanline loop per (property count, combiner,
+plotter) triple.** The property count was already a compile-time specialisation
+(`rast_fn_6..14`); this extends the same treatment to the two calls that were
+left, so both become inlined code and a store. 36 instantiations, selected once
+per draw call, nothing in the inner loop.
+
+### Which 36? The census said so, not a guess
+
+`-DESP_SOFT_CENSUS` counts fragments per shader program and prints every
+program the game creates. That matters because the instantiations are
+compile-time: you need the complete set up front, not the set a single scene
+happens to use.
+
+| at frame 30 (title screen; previously mislabelled castle grounds) | programs created | programs that drew |
+|---|---|---|
+| | 26 | **3** |
+
+The three that drew were `00000200` (untextured, 66 489 fragments),
+`00000045` (tex×rgb, 20 157) and `01200a00` (tex×rgba decal, 2 150) - two
+combiners doing 98 % of the work. The full 26-program list × two z_write states
+is what the table in `gfx_soft.c` contains.
+
+### Measured
+
+| 320×240 | generic | specialised | delta |
+|---|---|---|---|
+| raster | 66.51 ms | **41.69 ms** | **−24.8 ms (−37 %)** |
+| engine/frame | 91.51 ms | **66.67 ms** | −24.85 ms |
+| cycles/fragment | 179 | **112** | −37 % |
+| cycles/passing fragment | 229 | **143** | −38 % |
+| checksum | `23795095` | `23795095` | identical |
+
+Same A/B, other resolutions (all checksums unchanged):
+
+| res | raster before | raster after | engine before | engine after |
+|---|---|---|---|---|
+| 320×240 | 66.51 ms | **41.69 ms** | 91.51 | **66.67** |
+| 240×180 | 39.53 ms | **25.47 ms** | 59.66 | **45.54** |
+| 160×120 | 19.78 ms | **13.43 ms** | 36.15 | **29.88** |
+
+And on the heavy scene, because frame 30 is the cheapest in the game. Free run,
+title screen, 30-frame window:
+
+| title screen | generic | specialised |
+|---|---|---|
+| raster | 94.2 ms | **73.9 ms** (−22 %) |
+| engine/frame | 131.3 ms | **111.6 ms** |
+
+### Correctness
+
+- **0 of 76 800 pixels differ** between the specialised and generic builds
+  (`tdeck-soft-dump` both ways, `tools/compare_frames.py`). Not a checksum
+  match - a full per-pixel comparison.
+- All three reference checksums reproduce: 320×240 `23795095`,
+  240×180 `1411a231`, 160×120 `08e53f8f`.
+- `-DESP_SOFT_NO_SPEC` forces the generic path, which is how the A/B above was
+  taken from one source tree.
+- Free run past frame 900 (the gate for anything touching the renderer). More
+  on that below - it caught a real bug.
+
+### The bug this nearly shipped with
+
+The first version of the instantiation table was written out by hand, and one
+row mapped `CID_TEX_RGB_RGB` to `combine_tex_tex_rgba`. Both are "two
+texture-ish things"; the first reads one tile and lerps two colours, the second
+samples *two texture units*. The scene that reaches it only ever selects tile 0,
+so the row dereferenced `cur_tex[1]`, which is NULL, and the free-run build
+panicked at the title screen (`LoadProhibited` in `rast_s12_c14_f1`,
+`EXCVADDR 0xc`).
+
+**The 30-frame benchmark never reached that shader.** It passed with a
+bit-identical image. Only the free-run gate found it.
+
+Two things came out of that:
+
+1. The table is now an X-macro over one `COMBINE_LIST`, so the combiner *name*
+   is never typed next to a CID and cannot disagree with it. A row can still be
+   wrong about which triples exist - that is what the census is for - but not
+   about which combiner a CID means.
+2. `rast_s12_c14_*` is now `combine_tex_rgb_rgb`, and the free run reaches
+   frame 900 clean.
+
+### What this changes in the plan
+
+- **Item 8 (fixed point) is now the whole remainder.** The frame is 66.7 ms, of
+  which the raster is 41.7. 112 cycles/fragment with no calls left in the loop
+  is close to what float arithmetic costs; the next step is to stop paying for
+  float at all.
+- **What is left in the loop is the texture sampler.** It is still
+  `tex->sample(tex, x, y)` through a pointer, and it is still one `callx8` per
+  textured fragment. Item 7 (texture hot window) said 22 % of fragments sample
+  a texture; that is 22 % of fragments paying a call plus a PSRAM read. Worth
+  folding into the same specialisation, but it is a bigger change (the sample
+  function depends on wrap mode, which is draw-time state like z_write).
+  *(Done 2026-11-30: `tex_sample_inline()`; BOB has 93 % textured fragments, and
+  the call costs 25.7 ms/frame there. See the section above.)*
+- Item 7 itself stays demoted: the call is the interesting part, not the cache.
+- The later attract-mode frame is 1.7× the raster cost of frame 30 even after
+  this change. The resolution decision (D3) should still be taken on a real
+  level (see the BOB section above).
+
+---
+
+## 2026-11-29  Saves persist, and a fake file A skips the intro cutscene
+
+Two changes that came out of wanting to get past the title screen faster. The
+second one costs no frame time; both were verified on the board.
+
+### Saves now survive a reset
+
+The EEPROM image (512 bytes) moved from a static array to NVS. That array was
+written and read correctly but lost everything on reset, so this is the first
+build where stars and cap switches survive a power cycle.
+
+Also fixed while doing it: the old `osEepromLongRead/Write` accepted **only**
+whole-image 512-byte transfers. The game saves one 56-byte block at a time,
+addressed in 8-byte units. Every save was returning -1 and being discarded,
+with the boot read still succeeding — silent progress loss. Both the addressing
+and the partial-transfer cases are implemented now, modelled on
+`src/pc/ultra_reimplementation.c` which had it right.
+
+### Intro cutscene skipped via a pre-seeded save file
+
+The intro is a Mario action (`ACT_INTRO_CUTSCENE`) chosen in `init_level()` by
+one condition: whether save file A exists. `esp_save.c` plants the minimum
+valid file A on a blank device, so the game skips the cutscene through its own
+logic and **the decompilation is unaffected**. `-DSM64_FAKE_SAVE_FILE`, on by
+default.
+
+The planted file is file A only, with the file-exists flag and the four cap
+flags: no stars, no coin scores, no doors unlocked. Files B/C/D stay empty and
+still show "NEW".
+
+### What broke while building it (worth remembering)
+
+1. **Signing the block wrong.** `save_file_load_all()` erases any block that
+   does not verify, and it sums `size - 2` bytes **including** the magic. The
+   first version wrote the magic into a temporary struct `memcpy`'d afterwards,
+   so the checksum covered zeroes — every block was rejected and the intro came
+   back with no error message anywhere. Caught by running the game's own
+   `verify_save_block_signature` (copied verbatim) over the planted bytes,
+   which is now how this class of bug gets checked.
+2. **Rejecting partial EEPROM transfers** (above).
+3. **Assuming the log showed the first boot.** `pio run -t upload` resets the
+   chip and boots once, so the first capture after flashing is already a
+   second boot with populated NVS. The reliable way to see the seeding path is
+   `-DESP_SAVE_WIPE`, which erases NVS before loading.
+
+### Measurements
+
+| | Value |
+|---|---|
+| 30-frame frame time | 91.47 ms (unchanged, within run-to-run noise of 91.3–91.7) |
+| checksum | `23795095` (unchanged) |
+| free run | 1380+ frames, no reboot |
+| boot cost | one 512-byte `nvs_get_blob`, before the first frame |
+| planted block | file A flags `0x0000000f`, all 10 blocks verify |
+
+The 30-frame window never reaches the title screen, so the checksum cannot show
+this change either way — it is a boot-path change, not a render one. The
+evidence is the `[save]` boot log lines and a 1380-frame free run.
+
+---
+
+## 2026-11-30  Where BOB's raster time actually goes: arithmetic, textures, or pixel store
+
+Before committing to the fixed-point rewrite (item 8) the obvious question is
+whether the remaining 170 ms is arithmetic at all. It is 67 % arithmetic — but
+the pixel store, which fixed point cannot help, is 28 % of the rasteriser on
+its own, so the rewrite has a floor worth knowing before starting.
+
+Two temporary measurement switches (`src/softrast/gfx_soft.c`):
+
+- `-DESP_SOFT_TEX_DUMMY` — `tex_get()` returns a constant texel. Because it is
+  inlined, the compiler then also drops the `u/v` scaling and wrap switches
+  that only fed it, so this removes the whole texture path.
+- `-DESP_SOFT_TEX_DUMMY=2` — same, but returns a texel derived from the wrapped
+  coordinates, so the coordinate math and the texel-dependent combiner
+  arithmetic both stay; only the cache read goes.
+- `-DESP_SOFT_NO_PLOT` — drops the framebuffer read/blend/pack/store, but
+  leaves the z-test and every z-write exactly as they are, so the fragment mix,
+  pass count and geometry are identical. An asm barrier keeps the combiner
+  result live.
+
+All runs: `tdeck-soft`, `-DSM64_BOOT_LEVEL=LEVEL_BOB`, 30 frames, no input.
+Each configuration was run twice (three times for the full build); the spread
+is under 0.3 ms, and `tris 1047`/`frag 219 949` are identical in every cell.
+
+### Four corners
+
+| raster/frame | plotter on | plotter off |
+|---|---|---|
+| **texture on** | **170.3 ms** | 123.1 ms |
+| **texture off** | 114.1 ms | 71.8 ms |
+
+| | ms | cycles/fragment | share |
+|---|---|---|---|
+| interpolation + combiner + z-test (no texture, no plot) | 71.8 | 78 | 42 % |
+| texture path (marginal, plotter on) | 56.2 | 61 | 33 % |
+| framebuffer read/blend/pack/store (marginal, texture on) | 47.3 | 52 | 28 % |
+| texture × plotter interaction | −5.0 | −5 | −3 % |
+| **total** | **170.3** | **185** | |
+
+The interaction is real and has a name: the texel's alpha decides whether a
+blend reads the destination at all, and `draw_pixel_blend_edge_zwrite` writes z
+only when `alpha > 0x80`. With a constant opaque texel the z-buffer is written
+more often than with real cut-outs and 401 of 186 048 textured fragments/frame
+(0.2 %) stop passing z. That is why `pass` and `texel` differ by exactly 401 in
+every dummy run; it is a second-order effect, not noise, and it biases the
+texture numbers by about ±0.2 ms.
+
+### The texture path, split further (all with the plotter on)
+
+| piece | ms | cycles/fragment | note |
+|---|---|---|---|
+| coordinate scale + wrap switch | 34.4 | 37 | `u*fw`, `v*fh`, float→int, wrap |
+| texel-dependent combiner arithmetic | 12.3 | 13 | constant texel lets the compiler fold it |
+| address computation + cache read | 9.5 | 10 | the only part that is memory |
+| **texture total** | **56.2** | **61** | |
+
+**The texel load is 9.5 ms of a 170 ms frame (5.6 %).** The expensive part of
+"textures" is the float coordinate math in front of it, which is why the next
+optimisation should not be a 16-bit texel format: even a free load would buy
+5 %. That is a useful negative result, because `03-renderer-spec.md` §6.1 still
+suggests packing the texcache to 16-bit.
+
+### What this means for item 8
+
+Fixed point addresses interpolation, the combiner and the coordinate math:
+71.8 + 34.4 + 12.3 ≈ **118 ms of the 170 ms** (69 %). It cannot touch the
+47.3 ms pixel store or the 9.5 ms texel load, so the rasteriser floor for a
+perfect Q16.16 rewrite is ≈ 57 ms at 320×240, and the frame floor ≈ 100 ms
+(the engine is 43 ms outside the rasteriser) — about 10 fps, not 30.
+
+So item 8 is still the largest single lever and still the right next step, but
+the 47 ms of PSRAM framebuffer read-modify-write is now a measured target in
+its own right, and should be planned alongside it rather than discovered after.
+All three buffers (two 150 KB framebuffers and the 150 KB z-buffer) are
+`MALLOC_CAP_SPIRAM`; the z-buffer alone would fit in internal SRAM.
+
+All three measurement switches are compiled out by default. The default build
+was rebuilt and re-run after adding them: 170.373 ms, checksum `5b1965b5`,
+`pass 198326`, `texel 186048` — bit-identical to before the refactor.
+
+---
+
+## 2026-11-30  160×120 rendered, nearest-neighbour doubled to the full panel
+
+New env `tdeck-soft-160x2`: `-DESP_SCREEN_W/H=160/120` plus
+`-DESP_DISPLAY_SCALE=2`. The rasteriser is untouched — it draws 160×120 into a
+38 KB framebuffer — and the scanout task repeats every pixel into a 2×2 block
+while staging into a 320×240 buffer, which then goes out in one windowed
+transfer. Integer scale only: 2 is exact for 160→320 and 120→240, which is why
+this mode exists for 160×120 and not for 240×180 (4:3, not an integer).
+
+BOB, 30 frames, hands-off:
+
+| | 320×240 | 160×120 ×2 | ratio |
+|---|---|---|---|
+| engine/frame | 213.3 ms | **91.9 ms** | 2.32× |
+| raster/frame | 170.3 ms | **52.1 ms** | 3.27× |
+| non-raster | 43.0 ms | 39.8 ms | 1.08× |
+| fragments/frame | 219 949 | **54 975** | exactly ¼ |
+| cycles/fragment | 185 | 227 | 1.23× |
+| staging (2×2 expand) | — | 10.5 ms | on core 0 |
+| SPI transfer | 15.5 ms (direct) | 18.5 ms (staged) | on core 0 |
+| panel wait | 0 | 18 µs | — |
+| checksum | `5b1965b5` | `16dc3537` | different scene, see below |
+
+- **The raster does not scale by 4×**, because the same 1047 triangles now
+  cover a quarter of the fragments: triangle setup and per-scanline work are
+  amortised over fewer pixels, so cycles/fragment rise from 185 to 227.
+- **The non-raster part barely moves** (43.0 → 39.8 ms): that is BOB's object
+  and physics work, which does not care about resolution. At 160×120 the
+  rasteriser is 57 % of the frame instead of 80 %, so fixed point buys less
+  here than the raw raster ratio suggests.
+- **The panel still receives 320×240**, so the transfer is the full 18.5 ms
+  (higher than the 15.5 ms direct push because it reads the staging copy and
+  competes with the raster for PSRAM). It is still entirely hidden: the main
+  thread waited 18 µs over 30 frames.
+- 10.9 fps in BOB against 4.7 at 320×240.
+
+### Readback
+
+The 30-frame run ends with the usual full-frame GRAM compare, which reports
+26 294/76 800 wrong, first at (16,0) `10a2` → `10a1` — a 1-LSB difference. The
+plain 320×240 build measured on the same board the same day is no better
+(25 307 and 27 456 wrong, first at `(8,0) 31a6` → `31a7` and
+`(0,0) 3c9f` → `3a9f`), so this is the panel readback quantising to 6 bits per
+channel, not a scaling fault: pure-red `f800` still reads back exactly. The
+screen was checked by eye — 2×2 blocks as expected, no artefact other than the
+blockiness. Do not use this readback as a pixel check in any build.
+
+---
+
+## 2026-11-29  Input: keyboard + trackball, and what polling costs
+
+Not a renderer change, but it is measured the same way and it spends frame
+budget, so it belongs here.
+
+`src/platform/esp_input.c` + `esp_controller.c` replace the "one controller,
+all axes centred" stub. The split is **keyboard = buttons + WASD stick,
+trackball = C buttons** (`04-platform-spec.md` §2.2).
+
+### Cost, A/B on the board
+
+Same 30-frame attract mode, checksum in every row is `23795095`:
+
+| configuration | engine ms/frame | delta |
+|---|---|---|
+| input compiled out (`-DESP_INPUT_DISABLED`) | 90.81, 90.88 | baseline |
+| core 1, 10 ms poll, 100 kHz I²C | 92.66, 92.66 | **+1.9 ms** |
+| core 0, 10 ms poll, 400 kHz I²C | 91.73 | +0.9 ms |
+| **core 0, 20 ms poll, 400 kHz, below scanout** | **91.27, 91.42** | **+0.5 ms** |
+
+Three separate things cost time and each was removed by measurement:
+
+1. **The core.** On core 1 every I²C read is CPU the rasteriser loses. Moving
+   to core 0 took 1.9 ms down to 0.9 ms — core 0 only has the 15.5 ms scanout
+   DMA, which is simultaneously overlapped anyway.
+2. **The I²C clock.** A 5-byte read is 384 µs at 400 kHz against 768 µs at
+   100 kHz. The slave accepts 400 kHz; the vendor demo's 100 kHz is the
+   *internal* matrix bus on the ESP32-C3 side, not this one.
+3. **The poll rate.** The engine samples the pad once per frame (100–300 ms),
+   so 50 Hz loses nothing as long as presses are accumulated between reads —
+   which they are.
+
+Also below the scanout task in priority now: a 384 µs read preempting a
+15.5 ms DMA burst lengthened frames, the same way it did on core 1.
+
+### What did not change
+
+- Checksum `23795095` with input enabled and disabled: the 30-frame harness
+  is still deterministic, so input does not perturb the render path.
+- Free run to **frame 1830**, no reboot (`tdeck-soft-run`), with the atomic
+  trackball handover in place.
+- All six envs build clean.
+
+### Verified on hardware, not just compiled
+
+With `-DESP_INPUT_TRACE` and pressing every key once, then rolling the
+trackball in all four directions:
+
+- all 11 bindings produced exactly the expected bit: `space→8000`, `x→4000`,
+  `z→2000`, `enter→1000`, `q→`20`, `e→10`, and WASD produced
+  `stick=±127` on the right axis;
+- holding two direction keys produced a diagonal, `stick=-128,-128`;
+- the trackball produced `btn=0008/0004/0002/0001` (C up/down/left/right) as it
+  rolled.
+
+The trackball's raw output also showed why the ISRs debounce: a single roll
+registered every direction at once before the 4 ms filter, which is contact
+bounce rather than four simultaneous presses.
+
+---
+
+## 2026-11-29  "PRESS START" drew as a bar: two G_TEXRECT decode bugs
+
+Not a performance change — no frame time moved — but recorded here because it is
+the second bug that only a run past frame ~900 could reveal, and because the
+image gate is the only thing that catches it.
+
+A frame dump at `SM64_FRAMES=140` (title screen, Mario head) showed a 52×202 px
+block of cyan / white / pale-yellow stripes down the left edge instead of the
+blinking "PRESS START" text at the bottom left.
+
+| bug | where | what |
+|---|---|---|
+| 1 | `src/softrast/gfx_pc.c`, `G_TEXRECT` case | 3-word GBI decoded out of the wrong words: `yl` read from `w1.w1`, `s/t` from `w2.w0`. The glyph's top edge became the texture origin, so every glyph rect spanned `y=0` down to its real bottom. |
+| 2 | `src/softrast/gfx_soft.c`, `gfx_soft_tex_rect()` | `u0`/`dudx` are in texels (`uls/32`, `dsdx/1024`) but `tex_sample_nearest()` multiplies by `fw`, i.e. wants normalised. With a 16 px glyph, `u` stepped a whole glyph per pixel and `& 15` wrapped every column to texel 0 — a solid block. |
+
+After fixing 1 the rectangles were correct (`30 186 46 202`, i.e. real glyph
+cells at the bottom left) but still solid white blocks; fixing 2 brought the
+glyphs back. Full write-up and the trace switch in `08-testing-and-debug.md`
+§5.z.
+
+**Nothing else moved.** Attract-mode baseline before and after:
+90.572 → 90.516 ms/frame, checksum `23795095` both times (no `tex_rect` occurs
+in the first 30 frames). Free run to frame 1440, no reboot. All six envs build
+clean.
+
+**Frame-dump checksum with the fix:** at `SM64_FRAMES=140`, 320×240, the dump
+checksum went `69fa8896` (striped bar) → `4f37d848` (correct rectangles, still
+solid blocks — bug 1 fixed, bug 2 present) → `4fe6fd52` (text). Unlike
+`23795095` these are title-screen values, so they are only comparable against
+builds of the same frame count.
+
+---
+
+
+A new env, `-e tdeck-soft-run`, drops the frame limit (`SM64_FREE_RUN` in
+`main.cpp`) so the game runs until reset. This is not a benchmark env — there
+is no summary at the end and progress lines are every 30 frames instead of 15 —
+but it is the only way to see scenes the 30-frame harness never reaches, and it
+is what exposed the Goddard crash below.
+
+Same build as the tier-2 rows (320x240, RGB565, direct push), board only:
+
+```
+frame      engine_ms   raster_ms/frame   what
+   30         99.6          66.2          castle-grounds attract mode (the harness window)
+   60         98.6          74.0
+  120        133.2         107.1
+  150-480    128-161        90-102        attract mode, steady
+  900        146.3          93.4
+  930        186.5         121.3          title screen starts (Goddard / Mario head)
+  960-1320   204-313       159-281        title screen
+```
+
+Two things to read from this:
+
+1. **The title screen is 2–3× the cost of the attract mode**, and it is not the
+   rasteriser alone: engine time rises with it (98 ms → 230–310 ms) because
+   Goddard builds its display lists on the CPU. The 30-frame window measures the
+   cheapest scene in the game.
+2. The attract-mode numbers also drift upward within the window the harness
+   *does* cover (66 ms at frame 30 → 90–102 ms by frame 150). Frame 30 is
+   warm-up; the 90.6 ms headline is therefore a best case, and `05-memory`-style
+   budget arguments should leave headroom for it.
+
+Run 1 of this env (before the fix below) crashed and reboot-looped; run 2 kept
+going to frame 1320 (~4.5 min) with no reset. No frame rate is claimed here:
+the UART progress line itself perturbs the frame, which is why it prints every
+30 frames and why this is not a timing env.
+
+### The crash this found: a writable variable in flash
+
+```
+Guru Meditation Error: Core 1 panic'ed (Cache error).
+Dbus write to cache rejected, error address: 0x3c799970
+Backtrace: drawscene (draw_objects.c:784) <- update_view <- gdm_gettestdl
+           <- geo_draw_mario_head_goddard <- ... <- game_loop_one_iteration
+```
+
+`0x3c799970` is `sMtxParamType`, a 4-byte flag in `goddard/renderer.c` that the
+Goddard matrix helpers write. `tools/sm64_ld.py` moves seven objects' `.data`
+into flash to reclaim internal DRAM, and `renderer.o` is one of them — it is
+mostly immutable tables, but those three scalars came along. Store to
+flash-mapped rodata = cache fault.
+
+Why it survived tier 1 and tier 2 undetected: Goddard only runs in the intro
+and title screen, and the harness stops after 30 frames of the attract mode.
+
+Fixed by `WRITABLE_EXCEPTIONS` in `tools/sm64_ld.py` (the other two are
+`sTimeScaleFactor`, `sGdPerspTimer`); cost 16 bytes of DRAM. Verified:
+
+```
+nm: sGdPerspTimer 3fc9d084 D   sMtxParamType 3fc9d088 d   sTimeScaleFactor 3fc9d08c d
+    (0x3fc9.... = internal DRAM; the broken build had them at 0x3c79...)
+
+script output: moved 137 read-only data sections to flash, kept 3 writable in DRAM
+
+tdeck-soft after the fix: 90.572 ms/frame, checksum 23795095  (unchanged)
+```
+
+So the fix is free: identical timing, identical image.
+
+---
+
+
+The rasteriser now stores RGB565, which is what the panel takes, so the scanout
+has no format conversion at all. Then, because the framebuffer is already in
+panel format, the staging copy became pure overhead and was removed too: the
+push task DMAs the framebuffer itself. Two changes, measured separately.
+
+```
+res       frame_ms  raster_ms  clear_ms  fill_ms  conv_ms  spi_ms   fps
+320x240    90.6      66.1       5.1      5.2      0       15.5   10.90
+240x180    59.0      39.3       2.8      2.9      0        9.2   16.68
+160x120    35.6      19.6       1.1      1.2      0        4.3   27.29
+```
+
+Against tier 1 (same build, same scene, same panel):
+
+| res | tier 1 | 565 + staging | **565 + direct push** | gain |
+|---|---|---|---|---|
+| 320x240 | 102.0 | 96.9 | **90.6** | −11.4 ms, 9.71 → 10.90 fps |
+| 240x180 | 65.0 | 62.0 | **59.0** | −6.0 ms, 15.15 → 16.68 fps |
+| 160x120 | 38.1 | 36.6 | **35.6** | −2.5 ms, 25.57 → 27.29 fps |
+
+### What each half actually bought
+
+**1. RGB565 framebuffer: −5.0 ms at 320x240.** A/B build `-e tdeck-soft-argb`
+(`-DESP_SOFT_ARGB8888`) keeps the old 32-bit r,g,b,a buffer and the conversion
+pass, and keeps the staging copy, so the comparison is exactly the format:
+
+| stage | ARGB8888 | RGB565 | delta |
+|---|---|---|---|
+| raster (incl. blend readback) | 66.4 | 67.9 | **+1.5** |
+| depth clear | 7.4 | 7.8 | +0.4 |
+| sky fill | 14.1 | 6.9 | **−7.2** |
+| conversion pass | 21.3 | 14.4 | **−6.9** |
+
+Read it honestly: **the rasteriser got slightly slower**, because a 565 store
+followed by an alpha blend has to unpack the destination back to 8-bit, while
+the ARGB path could read the destination's channels directly. That is +1.5 ms,
+about 2 %. Everything else got faster because the streams halved: the sky fill
+is half the bytes, and the conversion pass now reads 150 KB instead of 300 KB.
+The net is a win, but not from the shading side — from the bandwidth side, which
+is what tier 1 predicted.
+
+The conversion did not go to zero at this stage (14.4 ms) because the staging
+copy is itself a 150 KB read + 150 KB write through the same contended PSRAM.
+That is what the second half removes.
+
+**2. Direct push: another −6.3 ms at 320x240.** A/B build `-e tdeck-soft-stage`
+(`-DESP_DISPLAY_STAGE`) keeps the staging copy. With the framebuffer already in
+panel format the copy moves exactly the same bytes it would send, so it is pure
+waste: `conv` drops from 14.4 ms to **0 µs**, and `clear`+`fill` also fall
+(7.8+6.9 → 5.1+5.2) because the main thread is no longer competing with a
+staging pass. It also **frees 300 KB** — two 150 KB staging buffers no longer
+exist.
+
+The cost is a narrower overlap window: the transfer now reads the framebuffer
+itself, so the buffer must stay untouched until the SPI transfer finishes, not
+just until the copy does. Per-framebuffer semaphores already express that, and
+at 320x240 the transfer is 15.5 ms against a 66 ms raster, so it is still fully
+hidden — the hand-off measures **11 µs**. At 160x120 the margin is thinner
+(4.3 ms transfer, 19.6 ms raster) but still comfortable; this is the number to
+watch when the rasteriser gets faster (`07-risk-register.md` R10).
+
+### The 565 output is pixel-identical to the ARGB build
+
+This is the check that matters for correctness, and it comes for free from a
+`[frame]` dump: `-e tdeck-soft-dump` prints the last framebuffer as RGB565 hex
+at the end of the run (then: same for a build with `-DESP_SOFT_ARGB8888`), and
+`tools/compare_frames.py` compares them.
+
+```
+$ pio run -e tdeck-soft-dump -t upload && ...
+$ pio run -e tdeck-soft-argb-dump -t upload && ...
+$ tools/compare_frames.py dump565.txt dump_argb.txt
+320x240: 0 of 76800 pixels differ (0.0000%)
+max channel delta (8-bit): r=0 g=0 b=0
+```
+
+Zero differing pixels is the expected answer, and it is worth saying why: both
+builds report through `soft_pixel_to_565()`, and the ARGB build's conversion
+pass used exactly the same truncation. So 565 storage loses precisely the bits
+the old pipeline threw away and nothing more. It also rules out a channel swap,
+a green-bit misalignment and an endian mistake in one shot — a 565 pack is
+easy to get subtly wrong, and a wrong one still looks "mostly right" on screen.
+
+The same run also gives an independent check on the blend path: blending
+unpacks the *stored* 565 pixel, so any error there accumulates over every
+blended fragment and would show up as many differing pixels, not zero.
+
+### Memory
+
+At 320x240, PSRAM free after the buffers went **3,186 → 3,785 KB**, +599 KB,
+as arithmetic predicts: two framebuffers 600 → 300 KB, staging 300 → 0 KB.
+The no-panel build (one framebuffer, no staging either way) moved 3,786 → 3,938 KB,
+i.e. exactly one framebuffer's 152 KB, which cross-checks the accounting.
+
+### What the 565 change did not move
+
+- **The rasteriser is still the frame**: 66.1 of 90.6 ms at 320x240, 73 %.
+  179 → 178 cycles/fragment. The format change moved the memory, not the math.
+- **Fragment load is identical**: 88,796 tested / 69,642 passing / 19,934
+  texels, so 1.28× overdraw and 22 % texturing, as before. The combinatorics
+  are unaffected by the pixel format.
+- **The texcache stays RGBA8888.** A 565 texel would lose the texel alpha that
+  the decal combiners blend by, so packing texels is the texture path's own
+  change (a 16-bit RGBA5551 format), not this one. It is noted in
+  `03-renderer-spec.md` §6.1 and deliberately not done here.
+
+Reproduce with `-e tdeck-soft` (565, direct push) and `-e tdeck-soft-dump` for
+the image. The comparison builds are gone; re-add `-DESP_SOFT_ARGB8888` or
+`-DESP_DISPLAY_STAGE` to a temporary env to repeat them.
+
+---
+
+## 2026-11-29  Tier-1 renderer + scanout optimisations
+
+All four tier-1 items from `optimization_plan.md`, each with the A/B that
+justifies it. Same scene and build as the section below, now at 320x240,
+8 MB PSRAM, SPI at 80 MHz.
+
+What changed:
+
+1. **Per-fragment reciprocal.** `gfx_soft.c`'s inner loop did `1.f / p[3]`
+   per fragment, which is libgcc `__divsf3` (20 dependent FP instructions
+   including `divn.s`). Replaced with `recip0.s` + two Newton–Raphson steps
+   (7 instructions, ~2^-32 accurate). **Measured: raster 75.9 → 65.2 ms.**
+   A/B build `-e tdeck-soft-recip` (which defines `ESP_SOFT_NO_RECIP` to put
+   the divide back) measured 75.88 ms on the same silicon minutes later, so
+   this is a clean 10.7 ms and the framebuffer checksum is unchanged.
+2. **LUTs → arithmetic.** `mult_tab` (64 KB) and `lerp_tab` (128 KB) in
+   `.psram_bss` replaced by `mul8()`/`lerp8()`, exact `(x*y)>>8` arithmetic.
+   **Raster did not move** (the tables were in the dcache and stayed hot), but
+   **192 KB of `.psram_bss` is gone** and the dependency on PSRAM for colour
+   maths is. `.psram_bss` 3.97 → 3.77 MB.
+3. **DMA clear — rejected, on measurement.** The depth clear is 150 KB of
+   streaming PSRAM writes per frame. Boot benchmark, 1200 KB per case:
+   `write32` 34.9 MB/s, `memset` 34.9 MB/s, `memcpy` 22.2 MB/s, GDMA copy
+   39.5 MB/s. `esp_async_memcpy` has no memset, so a DMA clear is a copy from
+   a full-size source: 2× the traffic for a 14 % faster engine, i.e. **slower**.
+   Not implemented. The clear/fill times are now counted separately instead
+   (`[soft] clear`/`fill`), and the real fix is RGB565 output (tier 2, item 5),
+   which halves both.
+4. **Async scanout.** The panel push used to block inside
+   `swap_buffers_end()`: 10.1 ms conversion + 31.3 ms SPI, all serialised.
+   Now the rasteriser double-buffers the framebuffer (two 300 KB PSRAM
+   buffers), and a task on core 0 converts frame N and DMAs it while the main
+   thread draws frame N+1. Each framebuffer has its own completion semaphore,
+   so a frame only waits for the frame *two* frames ago.
+   **Frame 143.4 → 102.0 ms** (6.9 → 9.7 fps), of which 10.7 ms is (1).
+   The push no longer appears in the frame at all: `wait` measured 8 µs.
+
+```
+res       frame_ms  raster_ms  conv_ms  spi_ms  clear_ms  fill_ms  wait_us   fps
+320x240   102.0      66.2      21.2    15.5     7.4     14.0        8    9.71
+240x180    65.0      39.0      11.6     8.9     4.0      7.5       11   15.15
+160x120    38.1      19.2       4.8     4.3     1.8      2.9       11   25.57
+```
+
+Reading it:
+
+- `spi_ms` is per-frame *on the push task*, not in the frame. It now scales
+  with the framebuffer, because the panel push is sized from `scr_width` /
+  `scr_height` — the lower-resolution envs used to convert and transfer a full
+  320x240 out of a smaller buffer (a real bug, found while measuring this
+  table; the 240x180 and 160x120 rows above are the corrected figures).
+- `conv_ms` **doubled** at 320x240 (10.3 → 21.2), because the push task's
+  ARGB→RGB565 pass now streams the framebuffer out of PSRAM while the main
+  thread streams the next frame, the z-buffer and the texcache in and out of
+  the same PSRAM. This is contention, not extra work: it is still hidden, but
+  it is why "hide the conversion" did not deliver its full 10 ms. It is the
+  measured argument for RGB565 end to end (tier 2, item 5): that removes the
+  pass, and with it the contention. The effect scales with the data both sides
+  move, which is why 160x120's conversion only costs 4.8 ms.
+- `clear_ms` and `fill_ms` **increased** at 320x240 (5.1 → 7.4, 10.1 → 14.0)
+  for the same reason. Together they are 21.4 ms of PSRAM streaming per frame
+  at 320x240, ~2/3 of the 34.9 MB/s the benchmark says the bus can do for
+  690 KB. At 160x120 the same three figures are 1.8 / 2.9 / 4.8 ms — the
+  contention is proportional to bandwidth, which is the whole story.
+- Load, now counted rather than estimated: **88,796 fragments/frame tested,
+  69,642 passing** (1.28× overdraw), **19,934 texels**, 780 triangles.
+  So **179 cycles/fragment tested, 228 per shaded fragment** at 240 MHz.
+  Only 22 % of fragments fetch a texel, and there are 3.5 fragments per texel.
+
+The 240x180 and 160x120 numbers push only their own corner of the panel, so
+their display costs are genuinely smaller. A playable mode at those resolutions
+has to scale into the panel's address window, which costs the full 320x240 wire
+time again — the numbers above are therefore an upper bound on what a
+lower-resolution mode can reach, not what it will ship at.
+
+### The same build without the panel (320x240, the since-removed `devkit-soft` env)
+
+```
+frame 90.9 ms   raster 64.3   clear 4.5   fill 8.8   everything else 13.3   fps 10.9
+fragments 88,796 / 69,642 passed    texels 19,934    checksum 05b7d36e
+```
+
+This is the cleanest confirmation of the contention claim, because it is the
+same rasteriser and the same scene with the display path compiled out:
+
+| stage | devkit | T-Deck | delta |
+|---|---|---|---|
+| raster | 64.3 | 66.2 | +1.9 |
+| depth clear | 4.5 | 7.4 | +2.9 |
+| sky fill | 8.8 | 14.0 | +5.2 |
+
+All three are PSRAM streams, and all three got slower purely because the push
+task is reading 300 KB + writing 150 KB per frame through the same bus. That is
+~10 ms of the panel build's cost that is *not* display work in the usual sense —
+it is the price of doing two memory-heavy things at once. It also closes the
+loop on the pre-tier-1 inference: this build measured 26.4 ms of "other" work
+(clear 4.5 + fill 8.8 + engine 13.3 = 26.6), so the estimate that attributed
+~13.6 ms of it to PSRAM clearing was right.
+
+Reproduce with `-e tdeck-soft` (320x240), `-e tdeck-soft-240` and `-e
+tdeck-soft-160`. The in-spec-SPI and float-divide A/B envs are gone; both are
+one `-D` away (`-DESP_TFT_SPI_HZ=40000000`, `-DESP_SOFT_NO_RECIP`).
+
+The SPI clock now barely matters at 320x240: the same build at 40 MHz
+(`-e tdeck-soft-40`) measures **103.6 ms** against 102.0 at 80 MHz, i.e. 1.5 ms
+for doubling the clock, because the 31 ms transfer is entirely hidden behind a
+66 ms raster. That is the point of the async scanout, and it means 80 MHz is a
+*robustness* choice (headroom for when the frame gets shorter, e.g. after the
+fixed-point work) rather than the 15 ms it used to be worth. At 160x120, where
+the frame is 38 ms and the transfer 4.3 ms, there is still 30 ms of slack.
+
+Determinism at 320x240 after tier 1: two runs 101.98 and 101.85 ms/frame
+(0.13 %), raster 66.24 / 66.18 ms, framebuffer checksum `05b7d36e` both times.
+The float-divide build still checksums `06ccc568`, i.e. only the last colour
+bits moved — as expected from a reciprocal accurate to ~2^-32 rather than
+correctly rounded.
+
+Frame is unchanged with the panel: a fresh flash after the doc edits measured
+101.98 ms, the same as before them.
+
+---
+
+## 2026-11-29  T-Deck · software rasteriser + SPI display push (baseline)
+
+The baseline this file started from: first end-to-end number on the real T-Deck: the DOS software rasteriser draws
+into PSRAM, the frame is converted to RGB565, and the ST7789 is driven over
+SPI2. This is the first measurement that includes the panel.
+
+```
+board   LilyGo T-Deck, ESP32-S3FN16R8 @ 240 MHz, 8 MB octal PSRAM
+        ST7789 320x240, SPI2, 40 MHz write (vendor setting), GPIO40/41/38/11/12
+        (the section above re-measures this build at 80 MHz after tier 1)
+build   -e tdeck-soft (ENABLE_SOFTRAST + ENABLE_DISPLAY), LovyanGFX 1.3.1
+scene   intro castle grounds, 30 frames, 780 triangles/frame (23,402 total)
+memory  framebuffer/z-buffer/texture cache + 150 KB RGB565 staging in PSRAM
+        (3.4 MB free after the 4.07 MB .psram_bss region)
+```
+
+```
+res       frame_ms  raster_ms  conv_ms  spi_ms  other_ms   fps
+320x240   143.4      75.6      10.1    31.3     26.4      6.92
+240x180    88.6      44.6       5.7    17.8     20.6     11.14
+160x120    49.0      21.9       2.5     8.1     16.4     20.00
+```
+
+At 80 MHz SPI (above the ST7789's ~62.5 MHz spec, see below), 320x240:
+
+```
+320x240   128.2      75.6      10.1    16.1     26.4      7.74
+```
+
+SPI clock steps, same build (320x240, full frame). Effective clock is
+1,228,800 bits divided by the measured push time:
+
+```
+requested    spi_ms   effective   result
+80 MHz       16.1     76.3 MHz    80/1 - real 2x step
+60 MHz       31.3     39.3 MHz    lands on the 40 MHz setting
+53.3 MHz     31.3     39.3 MHz    lands on the 40 MHz setting
+40 MHz       31.3     39.3 MHz    80/2
+26.7 MHz     56.7     21.7 MHz    below the request, not 80/3
+```
+
+The peripheral divides its 80 MHz source with an integer divider, so **53 and
+60 MHz are not real steps** — they run at 40. Pushing the request below 40 does
+not land on 26.67 either; it drops to ~21.7 MHz. In practice the usable points
+are 40 and 80 MHz, and there is no settable clock between 40 and the ST7789's
+~62.5 MHz limit. Note the 98 %/95 % wire efficiency at 40/80 MHz is not 100 %:
+LovyanGFX splits the frame into DMA chunks, and the inter-chunk gaps are that
+few percent.
+
+`other` is engine time that is neither raster nor display (vertex transform,
+display-list walk, audio); it is the same 26.4 ms the devkit measured without a
+display, so the display work is cleanly separated.
+
+Notes:
+
+- **The SPI bus is saturated.** 320x240x16 bits = 1,228,800 bits; at 40 MHz the
+  wire time is 30.7 ms and the measured push is 31.3 ms (98 %). At 80 MHz it is
+  15.4 ms of wire and 16.1 ms measured (95 %); the remainder is the gap between
+  DMA chunks. The only ways to cut it are a faster clock, fewer pixels, or
+  overlapping the transfer with compute.
+- **The push is blocking.** `pushImage()` copies each chunk and waits for the
+  DMA. Overlapping it (double-buffered async DMA, or the second core) would
+  hide the 31 ms behind the next frame's rasterisation and take 320x240 from
+  143 ms to ~112 ms (6.9 -> 8.9 fps) without touching the rasteriser.
+  **Done** — see the tier-1 section above, which measured 102.0 ms.
+- **Render resolution does not buy SPI headroom.** The 160x120 run pushes only
+  that corner of the panel, so its 8.1 ms is a real quarter-size transfer. A
+  playable 160x120 mode has to upscale to 320x240, which costs the full 31 ms
+  again. The panel's pixel count, not the framebuffer's, sets the SPI floor.
+- **Conversion is not free.** ARGB8888 -> RGB565 reads 300 KB and writes 150 KB
+  of PSRAM per frame: 10.1 ms at 320x240. Writing RGB565 directly from the
+  rasteriser (or converting a strip into internal RAM just before each DMA)
+  would remove most of it.
+- **Display verification is only coarse.** A 16x16 solid-red block pushed and
+  read back from panel GRAM comes back exact, which proves the SPI link, the
+  address window and the RGB565 byte order. A full-frame readback is not
+  trustworthy on this panel: ~1 % of pixels differ, the first mismatching pixel
+  moves between runs ((270,46), then (281,45)), and the errors are multi-bit
+  (`d69a` -> `f69a`), so it is the panel/driver read path rather than a
+  repeatable transfer fault. Do not use it as a pixel-perfect check; confirm
+  the image on the panel. The framebuffer itself is verified by its checksum,
+  which is identical across runs and across build variants.
+  **Updated 2026-11-30:** with the RGB565 build the full-frame mismatch is
+  actually about a third of the pixels differing by 1 LSB both at 320×240 and
+  in the 160×120×2 mode, i.e. the panel readback is quantising to 6 bits per
+  channel rather than the earlier ARGB build's multi-bit errors. Either way:
+  not a pixel check. See the 160×120 ×2 section.
+- **80 MHz** halves the transfer (31.3 -> 16.1 ms) and the 16x16 readback still
+  passes, but it is above the ST7789 write-cycle limit (~62.5 MHz) and the
+  vendor uses 40 MHz. **It is now the default**: the image was checked on the
+  panel and showed no artefacts, and it has since run for thousands of frames
+  across every measurement in the tier-1 and tier-2 sections above.
+  `-DESP_TFT_SPI_HZ=40000000` reproduces the in-spec configuration.
+- Four 40 MHz runs of the 320x240 build agreed within 0.3 % (143.44, 143.40,
+  143.14, 143.15 ms; raster 75.64, 75.62, 75.47, 75.47 ms), and the framebuffer
+  checksum was identical every time.
+- LovyanGFX costs ~100 KB of flash (`.flash.text` 927 KB, firmware 10.09 MB of
+  the 12 MB app partition).
+
+---
+
+## 2026-11-29  phase 2 skipped · DOS software rasteriser on the board
+
+Decision: skip the synthetic Jet benchmark and test the DOS port's real
+software rasteriser (`~/sm64-port/src/pc/gfx/gfx_soft.c`) directly. This is the
+first number that includes actual shading.
+
+```
+board   ESP32-S3 N16R8 @ 240 MHz, 8 MB octal PSRAM, WiFi/BT off
+build   devkit-soft (ENABLE_SOFTRAST; env since removed), -Ofast, float maths,
+        single core, gfx_soft.c + the DOS port's gfx_pc.c, unmodified algorithm
+scene   intro castle grounds, 30 frames, 780 triangles/frame (23,402 total)
+memory  framebuffer, z-buffer, 64 KB texture cache and the 197 KB lerp/mult
+        tables all in PSRAM; no display, no SPI push, no audio output
+```
+
+```
+res       frame_ms   raster_ms   fps    raster share
+320x240   101.0      74.5         9.8    74 %
+240x180    64.8      44.1        15.2    68 %
+160x120    38.2      21.8        25.6    57 %
+
+non-raster engine time   26.5 ms   20.7 ms   16.4 ms
+```
+
+(The same build on the T-Deck, in the section above, rasterises in 75.5 ms at
+320x240 rather than 74.5 ms. Cause not isolated: the difference appeared once
+the display path was linked in, which adds a 150 KB PSRAM staging buffer and
+450 KB/frame of conversion traffic. It is 1.3 %, but it means the "no display"
+numbers are not byte-for-byte transferable to the display build.)
+
+Notes:
+
+- Fill-bound, not setup-bound: raster time tracks pixel count (240x180 is 56 %
+  of the pixels, 59 % of the time; 160x120 is 25 % / 29 %). Vertex transform and
+  display-list work is a fixed-ish cost on top.
+- The 26.5 ms non-raster figure at 320x240 is ~17 ms more than the same engine
+  with the dummy renderer (9.17 ms). The DOS `gfx_pc.c` does its own triangle
+  clipping and feeds premultiplied W coordinates, so it is not free either.
+  Optimising only the pixel loop caps 320x240 at 1/26.5 ms ≈ 38 fps.
+- To reach 30 fps: ~1.2x on this renderer at 160x120 (already 25.6), ~2x at
+  240x180, ~3x at 320x240. Fixed point and the second core are the two planned
+  levers and are not in these numbers.
+- Scene caveat: the intro is a light scene (780 tris/frame, 64 KB of textures
+  ever uploaded). The feasibility study measured 46k-191k fragments/frame across
+  levels; heavier levels will scale with fill, not with this triangle count.
+- Renders real geometry: 25 % of the 320x240 frame is non-black and the ASCII
+  luminance dump shows the castle silhouette, so the timing is not a blank
+  frame. Two consecutive runs were identical to the microsecond (frame time,
+  raster time, checksum).
+
+Porting work needed to get it running (all in `src/softrast/`, none in the
+rasteriser's algorithm):
+
+1. Framebuffer, z-buffer and texture cache allocated with
+   `heap_caps_calloc(MALLOC_CAP_SPIRAM)`: internal DRAM has ~90 KB free and the
+   320x240 framebuffer alone is 300 KB.
+2. `lerp_tab`, `mult_tab` and `tex_hdr` (197 KB + 110 KB) moved to `.psram_bss`.
+3. Texture-import scratch buffers were on the stack (up to 32 KB) against an
+   8 KB Arduino loop stack; moved to static PSRAM. `import_texture_rgba16` and
+   `_ia16` also had 8 KB buffers but need 16 KB for a 64x64 texture - a silent
+   overflow on a PC stack, an "Unhandled debug exception" here.
+4. `GfxRenderingAPI` extended with the DOS port's optional `fill_rect`,
+   `tex_rect`, `set_fog_color`, `shutdown` callbacks (the DOS `gfx_pc.c` calls
+   them).
+5. `configEnableFog` / `configFiltering` stubs for the DOS `gfx_pc.c`.
+
+---
+
+## 2026-11-29  phase 1  ·  bare ESP32-S3 N16R8 (board)
+
+**First real-silicon run of the engine.** Dummy renderer and null audio sink, so
+this measures game logic + display-list interpretation + audio synthesis, *not*
+rasterisation. It is the baseline phase 2 adds a rasteriser on top of.
+
+```
+board   ESP32-S3 QFN56 rev v0.2, 16 MB flash, 8 MB embedded octal PSRAM
+build   devkit (env since removed; board esp32-s3-devkitc-1, qio_opi), -Ofast,
+        WiFi/BT off
+link    .flash.text 764 KB, static DRAM 85.1%, .psram_bss 3.34 MiB
+```
+
+```
+60 frames, 3 runs:
+wall                601,342 us   (99.776 fps)   <- includes one 10 ms tick delay per frame
+engine              9,170-9,171 us/frame
+draw calls          350
+triangles           48,386       (806.4/frame)
+internal heap       92 KB free, 41 KB largest
+PSRAM heap          4,692 KB free, 4,607 KB largest
+repeatability       3/3 runs identical (frame time, triangles)
+```
+
+Notes:
+
+- The 1-tick `vTaskDelay(1)` is 10 ms at `CONFIG_FREERTOS_HZ=100`; because the
+  engine finishes at 9.17 ms, the delay only waits ~0.85 ms and the loop locks
+  to the tick grid. Wall fps therefore says nothing about headroom — use the
+  engine figure. Any future frame-loop change must keep the delay, or the task
+  watchdog needs explicit feeding.
+- 9.17 ms/frame with **no rasteriser** is higher than the feasibility study's
+  ~0.5 M instr/frame for logic + audio. The remainder is `gfx_pc.c`'s display
+  list interpretation and vertex transform, which is real work that phase 2
+  must add to, not replace. This is the number to watch when the renderer
+  lands.
+- Triangle count is bit-identical to the emulator (48,386), so the engine's
+  behaviour does not diverge on Xtensa.
+
+---
+
+## 2026-11-29  phase 1  ·  link sizes and boot (esp-emu)
+
+**Not a performance measurement.** Phase 1 ran on `esp-emu` (see the caveat
+above); the fps line is recorded only to prove the frame loop is deterministic.
+Everything else here is a property of the link and of IDF's memory layout, and
+is identical on the board.
+
+```
+target            ESP32-S3 (LilyGo T-Deck, N16R8), Arduino/PlatformIO, -Ofast
+partition table   app @0x20000, 12 MiB
+```
+
+### Image
+
+```
+firmware.bin                 9,919,808 B   78.8% of the 12 MiB app partition
+.flash.text                    782,048 B   (764 KB)  engine code
+.flash.rodata                8,979,224 B   (8.56 MiB) assets linked directly
+.dram0.data                     89,524 B   (87 KB)
+.dram0.bss                     189,288 B   (185 KB)
+  -> static DRAM              278,812 B   85.1% of 327,680 B
+.psram_bss                   3,500,800 B   (3.34 MiB) engine statics
+```
+
+### Runtime (emulator only)
+
+```
+60 frames in 236,337 us            253.874 fps   <- NOT a board number
+engine time                          3.322 ms/frame   (board: 9.170 ms, 2.8x)
+draw calls                            350
+triangles                          48,386       806.4/frame
+internal heap after init       94 KB free, 41 KB largest
+PSRAM heap after .psram_bss claim  4,715 KB free, 4,607 KB largest
+repeatability                  3/3 runs bit-identical (incl. frame counts)
+```
+
+Notes:
+
+- 806.4 triangles/frame sits inside the feasibility study's 127–1042 range and
+  near its ~400 typical figure; the intro scene is heavier than the study's
+  average.
+- The `.flash.rodata` figure is why the asset strategy in
+  `05-memory-and-flash.md` §3 matters: 8.56 MiB of linked assets push the
+  PSRAM mapping base to `0x3c960000`, leaving only 4.7 MB of PSRAM heap after
+  the engine's statics. Moving assets to a flash-mapped partition in a later
+  phase drops that base back to ~`0x3c0c0000`.
+
+---
+
+Template:
+
+```
+## YYYY-MM-DD  commit <sha>  [phase N]
+Target: ESP32-S3 @ 240 MHz, 80 MHz octal PSRAM, WiFi/BT off, <build flags>
+
+### SM64-shaped synthetic scene (Jet fixed point, ~800 tris, ~107k frags, 1.35x overdraw)
+res       cores   render_ms  upper_ms  lower_ms  push_ms  fps
+320x240   1       -          -         -         -        -
+320x240   2       -          -         -         -        -
+240x180   2       -          -         -         -        -
+160x120   2       -          -         -         -        -
+
+### Audio
+create_next_audio_buffer 2x544:   - us/frame  (-% of a 33 ms budget)
+
+### Microbenchmarks
+internal memset 150 KB:      - ms
+PSRAM memset 150 KB:         - ms
+internal->PSRAM memcpy:      - ms
+SPI push 320x240 @80MHz:     - ms
+float divide:                - cycles
+recip0.s + 1 NR step:        - cycles
+tex sample internal random:  - cycles
+tex sample PSRAM random:     - cycles
+
+### Notes
+-
+```
+
+Reference values from the feasibility study (x86 host, for context only — not
+target numbers):
+
+- Full softrast frame @320x240: 78 G instructions / 4000 frames (~19.5 M/frame
+  including SDL present; ~14 M/frame excluding it)
+- Rasteriser share: ~96 % of frame cost
+- Game logic + audio mix: ~0.5 M instr/frame
+- Fragments/frame: ~107 k (range 46 k - 191 k)
+- Triangles/frame: ~400 (range 127 - 1042)
+- Overdraw: ~1.35x
+- Texture cache in use: 114 KB (intro), 196 KB capacity
+- gfx_soft rasteriser: ~130 x86 instructions per fragment

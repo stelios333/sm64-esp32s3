@@ -1,0 +1,9 @@
+# Name,    Type, SubType,  Offset,   Size,     Flags
+# Phase 1 bring-up table: everything (engine + assets) is compiled into the app,
+# so the app partition has to hold ~6 MB. Shrink it once assets move to their
+# own mmapped partition (see 05-memory-and-flash.md).
+nvs,       data, nvs,      0x9000,   0x4000,
+phy_init,  data, phy,      0xd000,   0x1000,
+factory,   app,  factory,  0x20000,  0xC00000,
+littlefs,  data, littlefs, 0xC20000, 0x100000,
+coredump,  data, coredump, 0xD20000, 0x10000,
