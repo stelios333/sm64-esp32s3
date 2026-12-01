@@ -460,13 +460,19 @@ The switch stays behind `-DESP_SOFT_OPAQUE_FASTPATH` as the negative result.
    at both resolutions. The walk was also found to be ~12 ms cheaper than the
    old profile claimed: the profiler's per-triangle hook cost ~2 µs per call.
    See the status below.
-3. **Banded internal-RAM framebuffer + z (item 10).** The 47.3 ms plotter and
-   the z traffic are PSRAM latency/bandwidth; the read fast path proved the
-   problem is not the read alone. A 320×24 or 320×32 band (fb + z = 30–40 KB)
-   fits the ~71 KB internal free at boot. Render the band in internal SRAM and
-   stream it out linearly. This is the way to beat the store cost, and it
-   composes with the band split only if the two cores use smaller bands
-   (2 × 320×16 × 4 B ≈ 40 KB).
+3. **Banded internal-RAM framebuffer (item 10) — but plan the RAM first.**
+   The 47.3 ms plotter and the z traffic are PSRAM latency/bandwidth; the read
+   fast path proved the problem is not the read alone. A 320×24 or 320×32 band
+   (fb + z = 30–40 KB) looked like it fit the ~71 KB internal free at boot, but
+   the internal-SRAM z experiment (D24) showed the real constraint: a static
+   array overflows `dram0_0_seg` by 34 KB, the largest internal heap block is
+   **30 KB**, and the two-chunk z allocator dropped the largest block to 11 KB.
+   A band must therefore be a heap allocation that fits one 30 KB block
+   (320×16 fb+z at 4 B = 20 KB is the realistic size), not a `.bss` array, and
+   it competes with the ~11 KB the display/audio tasks want. Z alone in
+   internal RAM is measured at **0.0 ms** (D24); the win here is the
+   framebuffer store, which has to pay for itself with much less RAM than
+   first assumed.
 4. **Texture coordinate DDA.** 34.4 of the texture path's 56.2 ms is
    `u*fw`, `v*fh`, float→int and the wrap switch. A 16.16 integer DDA is a much
    narrower change than the rejected full Q16.16 inner loop (D4) and targets
@@ -519,6 +525,31 @@ This does not change the renderer ranking below: at 160×2 the walk is still
 31 % of the frame, at 320×240 the raster is still 80 %, and the band split's
 core-0 budget just got ~14 ms of synth time back.
 
+
+
+---
+
+# Status — internal-SRAM z buffer at 160x2: rejected (2026-12-01)
+
+Asked whether the 160x120 depth buffer (38,400 bytes, 16-bit) can live in
+internal SRAM and be faster. It can, and it is not worth it.
+
+- **Fit:** a static `.bss` array overflows `dram0_0_seg` by 34,008 bytes, and
+  the internal heap's largest block after init is 30 KB, so the buffer has to
+  be two 19,200-byte chunks with one predictable compare per z access.
+  `[mem] init int_free` falls 51 KB -> 33 KB (silent) and `int_largest`
+  30 KB -> 11 KB.
+- **Result, silent 160x2 free-run, 37-38 windows:** frame **87.59 -> 87.58 ms**.
+  The clear bucket falls **1.9 ms -> 59 us** (-1.8 ms) and the raster counter
+  only -0.5 ms; the frame does not move. With audio (31 windows each):
+  106.22 -> 105.65 ms mean, inside the ~5.5 ms sd of that build.
+- **Decision (D24):** reverted. 38 KB of the only internal headroom the display
+  and audio tasks have, for 0.0 ms in the play build.
+
+This also corrects the RAM assumption behind item 3 below: the internal free at
+boot is ~71 KB but the largest block is 30 KB, so a 320x240 band has to fit one
+block (320x16 fb+z = 20 KB), and the z half of it is already measured worthless
+on its own.
 
 ---
 

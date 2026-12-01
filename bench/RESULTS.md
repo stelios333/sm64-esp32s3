@@ -22,6 +22,68 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-01  Internal-SRAM depth buffer at 160x2: clear 1.9 ms -> 0.06 ms, frame unchanged
+
+**Rejected (not kept).** At 160x120 the 16-bit depth buffer is 38,400 bytes, the
+one PSRAM structure in the play build small enough for internal DRAM. The
+question was whether moving it would pay for the internal RAM it costs.
+
+It fits, but only as two blocks. `dram0_0_seg` has no room for a static array
+(a 37.5 KB `.bss` array overflowed the segment by 34,008 bytes), and the
+internal heap's largest free block after init is 30 KB, so one 37.5 KB
+`heap_caps_calloc()` fails too. Two 19,200-byte chunks succeed; the raster then
+pays one predictable compare per z access to pick the chunk (`idx < 9600`).
+That is what the A/B build did:
+
+```
+gfx_soft: zbuffer 160x120 in internal SRAM (9600+9600 px)
+[mem] init int_free=51KB int_largest=30KB   (PSRAM z)
+[mem] init int_free=33KB int_largest=11KB   (internal z, silent build)
+```
+
+**A/B, free-run BOB, no input, same tree, both builds flashed in one session.**
+Silent 160x2 (38 and 37 report windows, frames >= 90) - no audio contention:
+
+| z buffer | frame mean | frame median | raster (mean / median) |
+|---|---|---|---|
+| PSRAM | **87.59 ms** | 87.24 | 51.96 / 51.85 ms |
+| internal | **87.58 ms** | 87.25 | **51.46 / 51.34 ms** |
+
+With audio at 22.05 kHz (31 windows each): frame 106.22 -> 105.65 ms mean,
+median 106.42 -> 104.26. The mean difference (-0.57 ms) is well inside the
+run-to-run spread of that build (sd ~5.2-5.5 ms, so the standard error of each
+mean is ~1 ms).
+
+**The clear got 30x faster and the frame did not move.** `-DESP_FRAME_PROFILE`
+on the internal build reports `clear 59 us` per frame, against ~1.9 ms when the
+depth buffer is in PSRAM - a 1.8 ms saving on a 37.5 KB memset, matching the
+35 MB/s PSRAM write figure. The silent frame mean is identical to 0.01 ms, and
+the raster counter only falls 0.5 ms, so most of the clear saving is absorbed
+somewhere else in the frame (it is not rendering work the CPU was waiting on;
+the double-buffered scanout on core 0 overlaps it).
+
+**Why it is not worth keeping:** it trades 38 KB of internal RAM - the largest
+block falls 30 KB -> 11 KB, which is the only headroom the display/audio tasks
+have - for a measured 0.0 ms in the shipping play build. The z traffic per
+fragment was already the smaller half of the memory problem (the framebuffer
+RMW is 47.3 ms at 320x240 against z's share inside the 71.8 ms
+interpolation+combiner+z bucket), and a 160x2 fragment is the cheapest in the
+project. If internal RAM is ever spent on the rasteriser, the 320x240 banded
+framebuffer (plan item 3) is the version with a measured store cost to attack.
+
+The code and the `-DESP_SOFT_Z_PIXELS` env flag were both reverted; the tree
+after this run is the same as `c92d97c`.
+
+Reproduce the internal build by adding the two-chunk allocator and
+`-DESP_SOFT_Z_PIXELS=19200` to `env:tdeck-soft-160x2`, then the silent pair:
+
+```
+PLATFORMIO_BUILD_FLAGS="-UESP_AUDIO -DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+```
+
+---
+
 ## 2026-12-01  Renderer front end: 1/w per vertex and hoisted divides, -1.9 % at 320x240
 
 Move 2 of the plan: the display-list walk. At 160x2 the walk is a third of the

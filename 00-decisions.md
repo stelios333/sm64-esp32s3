@@ -684,6 +684,40 @@ bit-identical, so re-check the checksum there.
 
 ---
 
+## D24 — Do not move the z buffer to internal SRAM at 160x2
+
+**Decided (2026-12-01): the depth buffer stays in PSRAM at every resolution.
+The internal-RAM z buffer was built, measured and reverted.**
+
+At 160x120 the z buffer is 38,400 bytes and internal DRAM looked like an easy
+win for the depth clear. Measured on the board (free-run BOB, silent, two builds
+in one session): **frame 87.59 -> 87.58 ms** - nothing - while the clear bucket
+went from ~1.9 ms to **59 us** (-1.8 ms). The saving exists but does not reach
+the frame; the clear is not on the critical path, and the double-buffered
+scanout on core 0 overlaps it.
+
+- **It does not fit easily.** A static `.bss` array overflows `dram0_0_seg` by
+  34 KB, and the internal heap's largest block is 30 KB, so the buffer has to be
+  two 19,200-byte chunks with a per-access `idx < 9600` compare. That works, but
+  it drops the largest internal free block from 30 KB to 11 KB.
+- **The cost is the risk.** 38 KB of internal RAM is the only headroom the
+  display and audio tasks have; spending all of it for 0.0 ms measurably invites
+  an allocation failure that only shows up on a different build flag
+  combination (for example enabling `-DESP_FRAME_PROFILE` or a bigger staging
+  buffer).
+- **The fragment traffic was already the small half.** The 320x240 raster split
+  has framebuffer RMW at 47.3 ms and z mixed into a 71.8 ms bucket, and 160x2
+  fragments are the cheapest in the project. If internal RAM is spent on the
+  rasteriser, the 320x240 banded framebuffer (plan item 3) attacks a measured
+  store cost instead.
+
+**Would change if:** z traffic ever becomes the dominant raster bucket at a
+shipping resolution, or if internal RAM stops being the binding constraint
+(for example a board revision with more DRAM available to the app). The full
+number set is in `bench/RESULTS.md` 2026-12-01.
+
+---
+
 ## Open questions I could not answer offline
 
 1. **Does an ESP32-S3 SM64 port already exist?** A forum post claims an
