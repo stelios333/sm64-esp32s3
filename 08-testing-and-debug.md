@@ -707,21 +707,35 @@ Audio is on in `env:tdeck-soft-160x2` behind `-DESP_AUDIO`. It is the only env
 with it; every other env stays silent, so the renderer benchmarks are unchanged.
 
 ```
-# the env default: audio on, 32 kHz stereo, software volume 1/8 (-18 dB)
+# the env default: audio on, 22.05 kHz stereo, software volume 1/8 (-18 dB)
 pio run -e tdeck-soft-160x2
 
 # silent A/B in the same tree (PLATFORMIO flags come after the env's)
 PLATFORMIO_BUILD_FLAGS="-UESP_AUDIO" pio run -e tdeck-soft-160x2
 
+# sample-rate A/B: 32000 is the old default (D22); 22050 is the default now
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN \
+    -DESP_AUDIO_SAMPLE_RATE=32000" pio run -e tdeck-soft-160x2 -t upload
+
 # quieter / louder: 4 = 1/16, 2 = 1/4
 PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_VOLUME_SHIFT=2" pio run -e tdeck-soft-160x2
 
-# reverb off: synthesis ~45 -> ~35 ms (frame at 160x2 BOB is unchanged)
+# reverb off: synthesis ~45 -> ~35 ms at 32 kHz (frame at 160x2 BOB is unchanged)
 PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_NO_REVERB" pio run -e tdeck-soft-160x2
 
-# more voices (default 10; 12 is ~0.82x real time, less margin)
+# more voices (default 10; 12 is ~0.82x real time at 32 kHz, less margin)
 PLATFORMIO_BUILD_FLAGS="-DESP_AUDIO_MAX_NOTES=12" pio run -e tdeck-soft-160x2
 ```
+
+**Sample rate (D22).** Changing `ESP_AUDIO_SAMPLE_RATE` changes both the I2S
+clock and `gAudioSessionPresets[].frequency`, so the engine resamples and the
+pitch stays correct. It does **not** change the block duration:
+`SAMPLES_HIGH/LOW` are 17 ms / 16.5 ms, so they are 544/528 samples at 32 kHz
+and 374/363 at 22.05 kHz. Keeping 544 samples at 22.05 kHz makes the synth's
+per-update chunk exceed `DEFAULT_LEN_1CH` (160 samples), overruns a staging
+buffer, and corrupts statics - the symptom was a `gfx_rapi == 0` panic in
+`gfx_flush`, not anything audio-shaped. If you change the rate, check the block
+count in `[audio] last kick` is ~frame/17 ms, and that `dropped` stays 0.
 
 **Volume keys.** With `-DESP_AUDIO` the keyboard has runtime volume: `I` (the
 key printed `-`) is one step quieter, `O` (printed `+`) one step louder. Each
@@ -826,6 +840,8 @@ back to `audio_null` rather than hanging.
 - [ ] 10 minutes of play: no heap leak (pool free stable), no watchdog
 - [ ] File select (press START, leave it 2 minutes): no watchdog. Holding
       jump gives one jump, not a bounce (`08-testing-and-debug.md` §5.ah)
+- [ ] Audio: `[audio] ... dropped 0`, `slow 0`, no panic; the rate is
+      22.05 kHz and a block still covers ~17 ms (D22)
 - [ ] After a renderer change: BOB frame budget recorded with
       `-DESP_FRAME_PROFILE` (raster / walk / clear / logic), not just raster
       (`08-testing-and-debug.md` §5.ai)

@@ -459,6 +459,9 @@ block is 17.0 ms of audio, so the stock 16-voice preset crosses real time at
 16-block maximum forever, the 400 ms target cap is reached, the frame follows
 synthesised audio time, IDLE0 never runs, and the watchdog aborts.
 
+> Since D22 the synthesis rate is 22.05 kHz: the block is 374 samples for the
+> same 17 ms and costs 31 % less, so the 10-voice cap now has more margin.
+
 - **Why cap instead of tuning the ring:** the ring target is only a cushion.
   If production is below consumption, no target can help; the work per second
   has to come down. Polyphony is the cheapest, most predictable lever (cost is
@@ -585,6 +588,41 @@ split.
 
 **Would change if:** the band split or internal-RAM banding moves work off the
 raster, in which case the walk becomes a larger share and gets the next slot.
+
+---
+
+## D22 — Synthesis and I2S run at 22.05 kHz; the block size scales with the rate
+
+**Decided (2026-12-01): the synthesiser and the I2S clock run at 22 050 Hz, not
+32 kHz. `gAudioSessionPresets[].frequency` is overridden to the same value
+before `audio_init()`, so the engine resamples its 32 kHz assets and pitch is
+unchanged. The PCM block size is a duration (17 ms), which is 544 samples at
+32 kHz and 374 at 22.05 kHz.**
+
+Measured A/B, BOB 160×2 free-run, 90 s each: synthesis **51.7 → 37.7 ms/frame
+(-27 %)**, frame mean **111.1 → 105.6 ms**, std-dev 15.4 → 7.2 ms, max
+162 → 128 ms. The median is within noise because the 66.9 ms raster already
+hides the synthesis; the win is less PSRAM contention and less preemption of
+the 80 ms-wall scanout. Ring drops and slow kicks stay at 0.
+
+- **Why it is safe:** `heap.c` derives `resampleRate = 32000/frequency` and
+  `playback.c` scales note frequency by `32000/gAiFrequency`, so the output
+  pitch does not change. The 11 kHz Nyquist limit is above what the T-Deck's
+  small speaker reproduces.
+- **Why the block size must scale (this bootlooped the first attempt):** the
+  engine splits a block into `gAudioUpdatesPerFrame` chunks, and each chunk
+  must fit `DEFAULT_LEN_1CH` (0x140 bytes = 160 mono samples). At 22.05 kHz
+  the engine's frame target is 368 and `updatesPerFrame` is 3, so a 544-sample
+  block makes 181-sample chunks, overruns the staging buffer and corrupts
+  static data. It surfaced as `gfx_rapi == 0` in `gfx_flush`, not as an audio
+  symptom. Keep the duration, not the count.
+- **Cap unchanged:** polyphony stays at 10. At 22.05 kHz the same 17 ms block
+  carries fewer samples, so the real-time margin improves; there is no reason
+  to raise the cap for this speaker.
+
+**Would change if:** a listening test finds the resampling audible on the
+speaker (it should not), or if a future renderer change makes the synth the
+critical path (then `-DESP_AUDIO_NO_REVERB` has the next 13 %).
 
 ---
 

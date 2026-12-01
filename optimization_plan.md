@@ -455,8 +455,8 @@ The switch stays behind `-DESP_SOFT_OPAQUE_FASTPATH` as the negative result.
    two-band split projects to roughly **128–135 ms/frame (7.5–8 fps)** without a
    rasteriser rewrite; that is a projection, not a measurement. Split z and
    clear by band too, and expect ~10 % PSRAM contention between the cores. At
-   160×2 core 0 already runs the audio synth and an 80 ms-wall scanout, so the
-   split has much less free core-0 time there.
+   160×2 core 0 already runs the audio synth (37.7 ms/frame at 22.05 kHz) and
+   an 80 ms-wall scanout, so the split has much less free core-0 time there.
 4. **Banded internal-RAM framebuffer + z (item 10).** The 47.3 ms plotter and
    the z traffic are PSRAM latency/bandwidth; the read fast path proved the
    problem is not the read alone. A 320×24 or 320×32 band (fb + z = 30–40 KB)
@@ -469,10 +469,43 @@ The switch stays behind `-DESP_SOFT_OPAQUE_FASTPATH` as the negative result.
    narrower change than the rejected full Q16.16 inner loop (D4) and targets
    16 % of the 320×240 frame. Measure before touching the texel format: the load
    is only 9.5 ms.
-6. **Resolution (D3).** BOB at 160×2 is measured at 87–90 ms silent and ~105 ms
-   with audio. The walk + game logic floor (~50 ms in the profile) does not
+6. **Resolution (D3).** BOB at 160×2 is measured at 87–90 ms silent and
+   105.6 ms mean with audio at 22.05 kHz (111.1 ms at 32 kHz, D22). The walk +
+   game logic floor (~50 ms in the profile) does not
    scale with resolution, so lower resolutions buy less than the pixel ratio
    suggests. 240×180 BOB still needs its own measurement; the title-screen
    numbers are not a substitute.
 7. **Clear.** 5.2 ms at 320×240 is a streaming write at the bus limit; DMA was
    measured slower. Only a banded or tagged z-buffer changes this.
+
+
+---
+
+# Status — audio at 22.05 kHz, and the block-size trap (2026-12-01)
+
+The synth and I2S clock now run at **22 050 Hz** instead of 32 kHz (D22). The
+engine resamples its 32 kHz assets through `gAudioSessionPresets[].frequency`,
+so pitch is unchanged. Measured A/B on BOB 160×2, 90 s free-run each:
+
+| | 32 kHz | 22.05 kHz |
+|---|---|---|
+| synthesis wall | 51.7 ms/frame | **37.7 ms/frame (-27 %)** |
+| frame mean | 111.1 ms | **105.6 ms (-5 %)** |
+| frame std-dev | 15.4 ms | 7.2 ms |
+| frame max | 162 ms | 128 ms |
+
+The median barely moves (104.8 → 104.1 ms) because the 66.9 ms raster already
+hides the synth; the win is less PSRAM contention and less preemption of the
+scanout. But the CPU headroom matters for the short-frame screens (title, file
+select), where the synth was closest to real time.
+
+**The trap:** the first build changed only the rate and kept the 544-sample
+block. It bootlooped with `gfx_rapi == 0` panics in `gfx_flush`: the engine at
+22.05 kHz uses `updatesPerFrame = 3`, so 544 samples make 181-sample chunks,
+and the fixed `DEFAULT_LEN_1CH` staging buffer holds 160. `SAMPLES_HIGH/LOW`
+are now durations (17 ms), 374/363 at 22.05 kHz, which is 125/121 per update.
+At 32 kHz they still evaluate to 544/528, so the A/B isolates the rate.
+
+This does not change the renderer ranking below: at 160×2 the walk is still
+31 % of the frame, at 320×240 the raster is still 80 %, and the band split's
+core-0 budget just got ~14 ms of synth time back.

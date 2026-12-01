@@ -13,6 +13,20 @@
 
 #include "audio/audio_api.h"
 
+// Synthesis and I2S sample rate (D22). The engine resamples its 32 kHz assets
+// to this rate (gAudioSessionPresets[].frequency), so pitch is unchanged; only
+// the synthesiser cost and the I2S clock scale. 22.05 kHz is 69 % of the work
+// of 32 kHz and its 11 kHz Nyquist limit is above what the T-Deck speaker
+// reproduces. Override with -DESP_AUDIO_SAMPLE_RATE=... to re-take the A/B.
+// Defined outside the ESP_AUDIO guard because the frame producer uses it to
+// size its PCM blocks even in silent builds.
+#ifndef ESP_AUDIO_SAMPLE_RATE
+#define ESP_AUDIO_SAMPLE_RATE 22050
+#endif
+// Stereo s16 bytes per millisecond of audio. Ring pacing targets are written in
+// milliseconds and converted with this, so they stay meaningful at any rate.
+#define ESP_AUDIO_BYTES_PER_MS ((ESP_AUDIO_SAMPLE_RATE * 4) / 1000)
+
 #ifdef ESP_AUDIO
 
 // Bring up the amplifier. Returns false if the I2S channel or the ring buffer

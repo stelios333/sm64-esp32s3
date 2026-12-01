@@ -22,6 +22,75 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-01  Audio at 22.05 kHz: synthesis 27 % cheaper, frame mean ~5 % faster
+
+The synthesiser now runs at **22.05 kHz**, not 32 kHz (D22). The engine resamples
+its 32 kHz assets (`resampleRate = 32000/frequency` in `heap.c`, and playback
+scales note frequency by `32000/gAiFrequency`), so pitch is unchanged; the I2S
+clock and the synthesis cost scale with the rate. Board: `tdeck-soft-160x2`
+(audio on), `-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN`, 90 s free-run each,
+no input, back-to-back builds in the same tree. `-DESP_AUDIO_SAMPLE_RATE=32000`
+is the A/B switch; the default is 22 050.
+
+| | 32 kHz | 22.05 kHz |
+|---|---|---|
+| synthesis wall time | **51.7 ms/frame** (median 52.4) | **37.7 ms/frame** (median 38.3) |
+| engine frame mean | **111.1 ms** | **105.6 ms** |
+| frame median | 104.8 ms | 104.1 ms |
+| frame std-dev | 15.4 ms | 7.2 ms |
+| frame max | 162.3 ms | 128.3 ms |
+| reports (30-frame windows) | 25 | 26 |
+| ring bytes dropped | 0 | 0 |
+| slow kicks (>250 ms) | 0 | 0 |
+
+A second 22.05 kHz run (14 windows, the first build of the pair) measured
+106.2 ms mean, 36.0 ms synthesis, so run-to-run spread is well under the 5.5 ms
+difference. The synthesis drop is the solid result: **-27 %**, matching the
+0.69x rate ratio. The frame time moves less because at 160×2 the raster
+(66.9 ms) is longer than the synthesis (37.7 ms), so the synth is still hidden;
+the win is less PSRAM contention and less preemption of `disp_push` (80 ms wall
+at 32 kHz). The median barely moves; the mean and the worst frame do.
+
+Blocks per kick were 6–7 at 374 samples, i.e. 101–118 ms of audio, matching the
+~105 ms frame plus the 20 ms margin - a sanity check that the engine really is
+synthesising at 22.05 kHz and not just feeding a slower I2S clock (which would
+have needed ~10–11 blocks and played 45 % slow).
+
+### The trap: the block size has to scale with the rate
+
+The first attempt changed only `frequency` and the I2S clock, keeping the
+544-sample block. It bootlooped: 11 panics in 50 s, every one a LoadProhibited
+in `gfx_flush` dereferencing `gfx_rapi == 0` - i.e. a static pointer was being
+overwritten, not an audio crash.
+
+Cause: the US synthesiser splits each block into `gAudioUpdatesPerFrame`
+chunks, and each chunk must fit the fixed `DEFAULT_LEN_1CH` staging buffer
+(0x140 bytes = **160 mono samples**). At 32 kHz, `gSamplesPerFrameTarget` is
+528 and `updatesPerFrame` is 4, so 544 samples give 136-sample chunks. At
+22.05 kHz the target is 368 and `updatesPerFrame` is 3, so 544 samples give
+181-sample chunks and the staging buffer is overrun.
+
+Fix: `SAMPLES_HIGH`/`SAMPLES_LOW` are now **durations**, not counts
+(`rate * 17 / 1000` and `rate * 33 / 2000`): 544/528 at 32 kHz, 374/363 at
+22.05 kHz. That is 125/121 samples per update, under the 160 limit. The
+32 kHz build still reproduces the old numbers exactly, so the A/B changes only
+the rate.
+
+Reproduce:
+
+```
+# default (22.05 kHz)
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+
+# A/B at the old rate
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN \
+    -DESP_AUDIO_SAMPLE_RATE=32000" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+```
+
+---
+
 ## 2026-12-01  Where BOB's 213 ms goes: frame budget, the display-list walk, and a rejected read fast path
 
 The renderer had only ever been reported as "raster plus everything else". A

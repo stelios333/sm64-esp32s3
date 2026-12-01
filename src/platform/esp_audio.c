@@ -39,10 +39,10 @@
 #include "esp_audio.h"
 #include "sm64_log.h"
 
-#define ESP_AUDIO_SAMPLE_RATE   32000
-#define ESP_AUDIO_RING_BYTES    (64 * 1024)   // 512 ms at 32 kHz stereo s16
-#define ESP_AUDIO_CHUNK_BYTES   512           // 4 ms; feeder <-> driver unit
-#define ESP_AUDIO_TARGET_BYTES  12800         // ~100 ms of lead for the synth
+// ESP_AUDIO_SAMPLE_RATE and ESP_AUDIO_BYTES_PER_MS come from esp_audio.h.
+#define ESP_AUDIO_RING_BYTES    (64 * 1024)   // 743 ms at 22.05 kHz stereo s16
+#define ESP_AUDIO_CHUNK_BYTES   512           // ~6 ms; feeder <-> driver unit
+#define ESP_AUDIO_TARGET_BYTES  (100 * ESP_AUDIO_BYTES_PER_MS)   // ~100 ms lead
 
 #ifndef ESP_AUDIO_VOLUME_SHIFT
 #define ESP_AUDIO_VOLUME_SHIFT 3              // 1/8 = -18 dB
@@ -302,7 +302,8 @@ bool esp_audio_i2s_init(void) {
         s_volume_shift = ESP_AUDIO_VOLUME_MAX_SHIFT;
     }
     s_started = true;
-    ESP_LOG("[audio] MAX98357A up: 32 kHz stereo, ring %u KB, volume 1/%u\n",
+    ESP_LOG("[audio] MAX98357A up: %u Hz stereo, ring %u KB, volume 1/%u\n",
+            (unsigned) ESP_AUDIO_SAMPLE_RATE,
             (unsigned) (ESP_AUDIO_RING_BYTES / 1024),
             (unsigned) (1u << s_volume_shift));
     return true;

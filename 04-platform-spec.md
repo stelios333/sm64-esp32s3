@@ -332,23 +332,37 @@ driver also raises GPIO10, but the audio path does it independently.
 
 ### 3.2 Format and buffering — implemented
 
-32 kHz stereo s16. The game produces 544-sample blocks (2,176 bytes); the
-engine's US path is fixed at 32 kHz. The I2S driver is the IDF `i2s_std` API
-(Arduino core 3.x deprecated the old `driver/i2s.h`):
+**22.05 kHz** stereo s16 (D22). The synthesiser is told the same rate through
+`gAudioSessionPresets[].frequency`, so the engine resamples its 32 kHz assets
+and pitch is unchanged. The game produces **17 ms blocks**: 374 samples
+(1,496 bytes) at 22.05 kHz, 544 samples (2,176 bytes) at the old 32 kHz. The
+count scales with the rate on purpose — see the `DEFAULT_LEN_1CH` note below.
+The I2S driver is the IDF `i2s_std` API (Arduino core 3.x deprecated the old
+`driver/i2s.h`):
 
 ```
-sample_rate   = 32000
+sample_rate   = 22050
 bits          = 16
 slots         = stereo (Philips / standard I2S)
 dma_desc_num  = 8
-dma_frame_num = 240         (~7.5 ms per descriptor)
+dma_frame_num = 240         (~10.9 ms per descriptor at 22.05 kHz)
 auto_clear    = true        (zeros on underrun, not stale audio)
 ```
 
-A 64 KB PSRAM ring (512 ms) sits between synthesis and the driver. The
-synthesis target is **not** a fixed depth: it is the previous frame's wall
-time plus 20 ms, clamped to 60–400 ms. A fixed 100 ms target underran in BOB at
-160×2, where a frame is ~114 ms; one frame of audio is the minimum.
+A 64 KB PSRAM ring (743 ms at 22.05 kHz) sits between synthesis and the
+driver. The synthesis target is **not** a fixed depth: it is the previous
+frame's wall time plus 20 ms, clamped to 60–400 ms, converted to bytes with
+`ESP_AUDIO_BYTES_PER_MS` (88 at 22.05 kHz, 128 at 32 kHz). A fixed 100 ms
+target underran in BOB at 160×2, where a frame is ~114 ms; one frame of audio
+is the minimum.
+
+**Do not keep the sample count when changing the rate.** The US synth splits
+a block into `gAudioUpdatesPerFrame` chunks and each chunk must fit
+`DEFAULT_LEN_1CH` (0x140 bytes = 160 mono samples). At 22.05 kHz the engine
+target is 368 and `updatesPerFrame` is 3, so 544 samples make 181-sample
+chunks, overrun the staging buffer and corrupt static data (it showed up as
+`gfx_rapi == 0` in `gfx_flush`). `SAMPLES_HIGH/LOW` are therefore durations
+(17 ms / 16.5 ms), not constants. D22 and `bench/RESULTS.md` 2026-12-01.
 
 Volume is a software right-shift of the samples, `ESP_AUDIO_VOLUME_SHIFT`
 default 3 (1/8 = -18 dB). The MAX98357A's gain is set by its SD_MODE resistor;
@@ -401,19 +415,22 @@ flash copy.
 
 ### 3.6 Cost, and the levers if it needs to be cheaper
 
-At 160×2 in BOB, audio adds **~17 ms/frame (~19 %)** over the silent build:
-engine 88 → ~105 ms, raster 50 → ~60 ms. The synthesis itself (43–46 ms) is
-hidden under the raster; the cost is PSRAM contention, because the 2.37 MB
-sound data and the 201 KB audio heap share the bus with the framebuffer.
+At 160×2 in BOB the audio build averages **105.6 ms/frame** against 87–90 ms
+silent (measured 2026-11-30), so audio still adds ~16 ms. The synthesis itself
+is **37.7 ms/frame at 22.05 kHz** (51.7 ms at 32 kHz) and is hidden under the
+66.9 ms raster; the cost is PSRAM contention, because the 2.37 MB sound data
+and the 201 KB audio heap share the bus with the framebuffer. Lowering the
+rate cut the synthesis 27 % and the frame mean 5 % (111.1 → 105.6 ms), with a
+much tighter worst case (max 162 → 128 ms).
 
-**The number that decides whether audio is stable:** a 544-sample block is
-17.0 ms of audio, and costs about **2.3 ms fixed + 1.0 ms per active voice**
-(title screen, measured). The stock preset's 16 voices therefore cross real
-time at ~14-15 voices; past that the ring can never refill and the frame
-follows synthesised audio time until the watchdog aborts. Polyphony is capped
-at **10** (0.62-0.72x) before `audio_init()`, and the task yields as above.
-Both are D18; the crash and the measurements are in `bench/RESULTS.md`
-2026-12-01.
+**The number that decides whether audio is stable:** a 17 ms block costs about
+**2.3 ms fixed + 1.0 ms per active voice** at 32 kHz (title screen, measured);
+at 22.05 kHz the same block has 31 % fewer samples, so the real-time margin is
+better. At 32 kHz the stock preset's 16 voices crossed real time at ~14-15
+voices; past that the ring can never refill and the frame follows synthesised
+audio time until the watchdog aborts. Polyphony is capped at **10** before
+`audio_init()`, and the task yields as above. Both are D18; the crash and the
+measurements are in `bench/RESULTS.md` 2026-12-01.
 
 Levers, in measured order:
 1. **`-DESP_AUDIO_NO_REVERB`** — cuts synthesis from ~45 to ~35 ms by zeroing
@@ -422,8 +439,9 @@ Levers, in measured order:
    short (title screen, 16 ms). About 13 % of a block.
 2. **`-DESP_AUDIO_MAX_NOTES=n`** — default 10; 12 is ~0.82x real time with
    less margin. Voices above the cap are not played.
-3. **22 050 Hz output** — would cut synthesis ~30 %, but the engine's buffer
-   parameters, resampler and the platform block size have to agree; not tried.
+3. ~~22 050 Hz output~~ — **done and default (D22).** Cuts synthesis 27 %
+   (51.7 → 37.7 ms/frame) and the frame mean 5 %; the block size had to scale
+   with the rate or the synth's staging buffer overruns.
 4. **`esp-dsp`** for the FIR/resample inner loops — the S3 FPU makes a float
    FIR a win.
 5. **Drop the SFX player**, keep music, as a last resort.

@@ -151,12 +151,21 @@ void exec_display_list(struct SPTask *spTask) {
 // same call order.
 // ---------------------------------------------------------------------------
 
-#define SAMPLES_HIGH 544
-#define SAMPLES_LOW 528
+// One block is ~17 ms of audio, not a fixed number of samples. The engine
+// splits a block into gAudioUpdatesPerFrame chunks and each chunk has to fit
+// DEFAULT_LEN_1CH (0x140 bytes = 160 mono samples) in the staging buffers, so
+// the block has to scale with the synthesis rate: 544 samples at 32 kHz, 374
+// at 22.05 kHz. Feeding 544 at 22.05 kHz made 3 chunks of 181 samples, overran
+// the staging buffer and corrupted static data (seen as gfx_rapi == 0 in
+// gfx_flush). See D22.
+#define SAMPLES_HIGH ((ESP_AUDIO_SAMPLE_RATE * 17) / 1000)
+#define SAMPLES_LOW  ((ESP_AUDIO_SAMPLE_RATE * 33) / 2000)
 
-// Two 544-sample blocks: the classic PC-port pacing for a ~16 ms frame.
+// Two PCM blocks: the classic PC-port pacing, sized for a ~16 ms frame at
+// 32 kHz (17 ms of audio per block). SAMPLES_HIGH/LOW scale with
+// ESP_AUDIO_SAMPLE_RATE so a block always covers the same audio duration.
 // The PCM scratch lives in PSRAM: internal DRAM is the scarce resource, and
-// 128 KB/s of audio traffic is nothing against the 35 MB/s PSRAM measured for
+// ~88 KB/s of audio traffic is nothing against the 35 MB/s PSRAM measured for
 // the rasteriser (bench/RESULTS.md).
 #define AUDIO_SCRATCH __attribute__((section(".psram_bss")))
 
@@ -183,23 +192,26 @@ static void audio_produce_blocks(u32 num_audio_samples) {
 // frame. When the raster is shorter than the synthesis (possible at 160x120),
 // the join waits for the difference - still no worse than doing it inline.
 #define ESP_AUDIO_MAX_BLOCKS 16
-// Voices the mixer can carry and still stay faster than real time: a block is
-// 17 ms of audio and costs ~2.3 ms + ~1.0 ms per voice, so 10 is ~0.7x and 12
-// is ~0.82x. See bench/RESULTS.md 2026-12-01 and D18.
+// Voices the mixer can carry and still stay faster than real time. The cost is
+// in samples: a 544-sample block costs ~2.3 ms plus ~1.0 ms per voice. At
+// 32 kHz that is 17 ms of audio (10 voices ~0.7x real time, 12 ~0.82x); at
+// 22.05 kHz the block is 374 samples for the same 17 ms and costs 31 % less,
+// so the cap has more headroom. It stays at 10 because extra voices are not
+// audible on this speaker and the note pools are sized by it. See D18/D22.
 #ifndef ESP_AUDIO_MAX_NOTES
 #define ESP_AUDIO_MAX_NOTES 10
 #endif
 // create_next_audio_buffer() writes num_samples * 2 s16 = one stereo block.
 #define ESP_AUDIO_BLOCK_BYTES (SAMPLES_HIGH * 2 * (int) sizeof(s16))
-// Keep at least one frame plus this much audio queued. The ring is 512 ms, so
-// the cap below leaves room for the burst that refills it.
+// Keep at least one frame plus this much audio queued. The ring is 743 ms at
+// 22.05 kHz, so the cap below leaves room for the burst that refills it.
 #define ESP_AUDIO_MARGIN_MS 20
-#define ESP_AUDIO_MIN_TARGET_BYTES (60 * 128)     // 60 ms at 32 kHz stereo s16
-#define ESP_AUDIO_MAX_TARGET_BYTES (400 * 128)    // 400 ms
+#define ESP_AUDIO_MIN_TARGET_BYTES (60 * ESP_AUDIO_BYTES_PER_MS)   // 60 ms
+#define ESP_AUDIO_MAX_TARGET_BYTES (400 * ESP_AUDIO_BYTES_PER_MS)  // 400 ms
 
 static SemaphoreHandle_t sAudioKick;
 static SemaphoreHandle_t sAudioDone;
-static volatile uint32_t sAudioTargetBytes = 100 * 128;
+static volatile uint32_t sAudioTargetBytes = 100 * ESP_AUDIO_BYTES_PER_MS;
 static volatile uint32_t sPrevFrameUs = 40000;
 static volatile uint32_t sAudioSynthUs;
 static volatile uint32_t sAudioSynthBlocks;
@@ -316,10 +328,11 @@ static void audio_synth_task(void *) {
 
 static void audio_frame_kick(void) {
     // Target = the previous frame's wall time plus a margin, converted to
-    // 32 kHz stereo bytes. One frame of audio is the minimum that keeps the
-    // DAC fed; the margin absorbs jitter. A fixed 100 ms target underran in
-    // BOB at 160x2, where a frame is ~114 ms.
-    uint32_t target = (sPrevFrameUs / 1000u + ESP_AUDIO_MARGIN_MS) * 128u;
+    // stereo s16 bytes at ESP_AUDIO_SAMPLE_RATE. One frame of audio is the
+    // minimum that keeps the DAC fed; the margin absorbs jitter. A fixed 100 ms
+    // target underran in BOB at 160x2, where a frame is ~114 ms.
+    uint32_t target = (sPrevFrameUs / 1000u + ESP_AUDIO_MARGIN_MS)
+                      * ESP_AUDIO_BYTES_PER_MS;
     if (target < ESP_AUDIO_MIN_TARGET_BYTES) {
         target = ESP_AUDIO_MIN_TARGET_BYTES;
     } else if (target > ESP_AUDIO_MAX_TARGET_BYTES) {
@@ -462,13 +475,21 @@ void sm64_main(void) {
     // time at ~14 voices: past that the ring can never refill, every kick does
     // the maximum work, and the frame collapses (bench/RESULTS.md 2026-12-01).
     // Cap polyphony before audio_reset_session() sizes the note pools.
+    //
+    // Same loop sets the synthesis rate (D22). audio_init() copies the preset
+    // into gAudioBufferParameters, and heap.c derives resampleRate from it as
+    // 32000/frequency, so the 32 kHz assets are resampled and pitch is
+    // unchanged. Only entries with a nonzero frequency are live presets.
     for (int i = 0; i < 18; i++) {
-        if (gAudioSessionPresets[i].frequency != 0
-            && gAudioSessionPresets[i].maxSimultaneousNotes > ESP_AUDIO_MAX_NOTES) {
-            gAudioSessionPresets[i].maxSimultaneousNotes = ESP_AUDIO_MAX_NOTES;
+        if (gAudioSessionPresets[i].frequency != 0) {
+            gAudioSessionPresets[i].frequency = ESP_AUDIO_SAMPLE_RATE;
+            if (gAudioSessionPresets[i].maxSimultaneousNotes > ESP_AUDIO_MAX_NOTES) {
+                gAudioSessionPresets[i].maxSimultaneousNotes = ESP_AUDIO_MAX_NOTES;
+            }
         }
     }
-    ESP_LOG("[audio] polyphony capped at %d voices\n", ESP_AUDIO_MAX_NOTES);
+    ESP_LOG("[audio] synthesis %u Hz, polyphony capped at %d voices\n",
+            (unsigned) ESP_AUDIO_SAMPLE_RATE, ESP_AUDIO_MAX_NOTES);
 #endif
 
     audio_init();
