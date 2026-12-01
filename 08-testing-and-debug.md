@@ -824,6 +824,8 @@ back to `audio_null` rather than hanging.
 - [ ] Castle grounds: decals and stonework correct, water blend correct
 - [ ] Save, reboot, load: stars and cap switches preserved
 - [ ] 10 minutes of play: no heap leak (pool free stable), no watchdog
+- [ ] File select (press START, leave it 2 minutes): no watchdog. Holding
+      jump gives one jump, not a bounce (`08-testing-and-debug.md` §5.ah)
 - [ ] Frame rate within 10 % of the recorded benchmark
 - [ ] Frame dump at a frame count past the title screen looked at, not just
       checksummed — text/HUD/pause menu have no automated test
@@ -922,3 +924,49 @@ The standing free-run gate (§5.ac) catches this class: any build that boots but
 has uninitialised statics tends to survive for a while and then die at a random
 consumer. Run `-e tdeck-soft-run` past frame ~900 after touching `setup()`
 ordering, `esp_memory.c`, or the display staging path.
+
+
+---
+
+### 5.ah File select, the scanout task, and held keys (2026-12-01)
+
+**Symptom.** Free-run + press START, then the file-select screen reboots after
+about 5 s:
+
+```
+E (...) task_wdt: Task watchdog got triggered.
+E (...) task_wdt:  - IDLE0 (CPU 0)
+E (...) task_wdt: CPU 0: disp_push        <- or audio_out
+```
+
+Do not chase the task named on the `CPU 0:` line. It is only whichever task
+was running when the 5 s timer expired: one capture caught `disp_push` in
+`Bus_SPI::writePixels`, another caught `audio_out` at the end of an
+`i2s_channel_write`. The invariant is that IDLE0 never ran. On this screen the
+game renders faster than the panel can be fed, so `disp_push` always has a
+queued job, and LovyanGFX's 512-byte DMA chunks busy-wait on `SPI_USR` with no
+blocking point. D19.
+
+**Reproduce and A/B.**
+
+```
+# old behaviour: no yield in push_task, file select reboots in ~5 s
+PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN -DESP_DISPLAY_PUSH_YIELD_MS=0" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+
+# fixed (default): leave file select for 80 s, 0 watchdog resets
+PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+```
+
+`ESP_DISPLAY_PUSH_YIELD_MS` lives in `esp_display.cpp`; default 1 ms. The
+audio feeder has its own `vTaskDelay(1)` on a zero-progress write. If the
+watchdog returns, check the core dump: `audio_synth` blocked at
+`esp_pc_main.c` (the kick semaphore) with notes <=10 and `slow 0` means the
+mixer is not the problem, even if the WDT line names `audio_out`.
+
+**Held keys.** If holding space makes Mario jump repeatedly, the frame is
+shorter than the 20 ms input poll and the accumulator-only path is back. The
+frame's key word must be `accumulator | s_key_mask` (the live matrix); the
+accumulator is only for taps. D20. Holding a key should produce exactly one
+`buttonPressed` edge.

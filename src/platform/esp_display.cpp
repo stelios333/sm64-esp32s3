@@ -238,6 +238,16 @@ static uint16_t *alloc_psram(uint32_t pixels, uint16_t **slot,
 
 #define STAGING_BUFFERS 2
 
+// A push is a burst of 512-byte DMA chunks with no blocking point inside
+// LovyanGFX, so on a screen that renders faster than the panel can be fed the
+// push task can stay runnable for a whole frame and never let IDLE0 run. The
+// file-select screen did exactly that: a task-watchdog abort on IDLE0, with
+// disp_push in writePixels. One tick between jobs bounds that at one push
+// (~15 ms at 320x240). Set to 0 to reproduce the old behaviour.
+#ifndef ESP_DISPLAY_PUSH_YIELD_MS
+#define ESP_DISPLAY_PUSH_YIELD_MS 1
+#endif
+
 struct PushJob {
     const soft_pixel_t *fb;
     uint16_t *buffer;      // NULL when pushing the framebuffer directly
@@ -298,6 +308,9 @@ static void push_task(void *) {
         sJobTail = (sJobTail + 1) % STAGING_BUFFERS;
 #if !DISPLAY_DIRECT_PUSH
         xSemaphoreGive(sPushDoneSem);
+#endif
+#if ESP_DISPLAY_PUSH_YIELD_MS > 0
+        vTaskDelay(pdMS_TO_TICKS(ESP_DISPLAY_PUSH_YIELD_MS));
 #endif
     }
 }

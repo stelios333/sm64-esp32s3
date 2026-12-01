@@ -389,3 +389,21 @@ to 10 voices before `audio_init()` and yielding a tick every 20 ms of
 synthesis (D18). 100 s free-run now: one boot, zero watchdog resets, ~10.5 fps.
 The renderer ordering is untouched; framebuffer traffic is still the next
 renderer job. Details: `bench/RESULTS.md` 2026-12-01.
+
+---
+
+# Status — file-select watchdog and held-key bounce fixed (2026-12-01)
+
+Press START on the free-run board, and the file-select screen rebooted after
+~5 s on the task watchdog. This was not the mixer: the scanout task
+(`disp_push`, core 0 priority 2) always had a queued frame because the screen
+renders faster than the panel is fed, and LovyanGFX's 512-byte DMA chunks
+busy-wait inside `writePixels`, so IDLE0 never ran. The push task now yields
+one tick after each frame (`ESP_DISPLAY_PUSH_YIELD_MS`, <=1 ms/frame); the
+audio feeder also yields on a zero-progress write. File select ran 80 s after
+the fix with 0 watchdog resets, and the 30-frame build is unchanged
+(36.2 ms engine, checksum `08e53f8f`). A separate input bug made held keys
+bounce when the frame beat the 20 ms poll; the frame now ORs the live matrix
+with the accumulator. D19/D20, `bench/RESULTS.md` 2026-12-01,
+`08-testing-and-debug.md` 5.ah. The sample rate was not lowered: the synth was
+at <=10 voices and well below real time on that screen.

@@ -22,6 +22,80 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-01  File-select watchdog: the scanout task never blocked
+
+With the audio crash fixed, the next reboot was on the **file-select screen**
+(press START on the free-running title screen). It looked like the same audio
+problem, but it was not:
+
+```
+E (54591) task_wdt: Task watchdog got triggered.
+E (54591) task_wdt:  - IDLE0 (CPU 0)
+E (54591) task_wdt: CPU 0: disp_push
+Backtrace: ... Bus_SPI::writePixels -> push_task
+```
+
+A second capture caught `CPU 0: audio_out` instead, and the earlier core dump
+had `disp_push` running while `audio_synth` was blocked on its kick
+semaphore. The task named in the WDT line is only whichever task happened to
+be running when the 5 s timer expired; the invariant is that **IDLE0 on core 0
+did not run for 5 s**.
+
+### Why: a runnable task with no blocking point
+
+On the file-select screen the game renders faster than the panel can be fed,
+so `disp_push` (core 0, priority 2) always has the next frame queued. Inside
+one 320x240 push, LovyanGFX (`Bus_SPI::writePixels`) slices the image into
+512-byte DMA chunks and waits for each with `while (*cmd & SPI_USR) {}`. The
+`vTaskDelay(1)` in `writeBytes` only runs for transfers larger than 32 KB, and
+these chunks are 512 bytes, so the task never blocks during the whole
+~15-17 ms push and goes straight into the next one. Over 5 s IDLE0 never gets
+the CPU. It is the same class of bug as D18, on a different task.
+
+The synthesiser was **not** overloaded on that screen: notes <=10, synth
+10-20 ms per kick, `slow 0`, and the core dump showed `audio_synth` asleep on
+its semaphore. Dropping the sample rate to 22.05 kHz was therefore not needed
+and was not done (it remains a future cost lever, `04-platform-spec.md` 3.6).
+
+### Fix: yield once per pushed frame, and once on a stuck audio write
+
+- `push_task()` does `vTaskDelay(1)` at the end of each job
+  (`ESP_DISPLAY_PUSH_YIELD_MS`, default 1; set it to 0 to reproduce).
+  The cost is <=1 ms per displayed frame, i.e. <=6 % of the 15.5 ms push, and
+  it bounds the time without IDLE0 at one push instead of seconds.
+- The I2S feeder yields a tick if `i2s_channel_write` returns an error with
+  zero bytes written, so a stopped channel cannot become a tight retry loop.
+
+**Measured after:** file select left running for **80 s**, one boot, **0
+watchdog resets**, 0 panic, notes <=10, `slow 0`. Before the fix it aborted
+~5 s after the screen appeared. The user then played through file select into
+BOB for several minutes without a reboot.
+
+The 30-frame title build is unchanged within noise:
+
+| | before | after |
+|---|---|---|
+| engine | 36.124 ms/frame | 36.249 ms/frame |
+| raster | 16.230 ms/frame | 16.301 ms/frame |
+| fps | 26.743 | 26.574 |
+| checksum | `08e53f8f` | `08e53f8f` |
+
+The 1 ms push yield is inside the 30 frames, so the small change is expected;
+the image is bit-identical.
+
+### The same screen exposed a held-key bug
+
+While playing, a held key (space/jump) behaved like repeated presses in areas
+where the frame was shorter than the input poll. The input task only re-added a
+held key on each **20 ms poll**, while the game reads the accumulator once per
+**frame**. A frame landing between "accumulator cleared" and the next poll saw
+the key up, so the engine saw a release+press. The fix is to OR the live
+polled matrix into the frame's key word: a held key is continuously down, and
+the accumulator is left to catch taps shorter than one poll. Confirmed by the
+user holding jump after the change.
+
+---
+
 ## 2026-12-01  Title-screen audio crash: synthesis past real time, polyphony capped
 
 The free-running title screen (`-DSM64_FREE_RUN`, audio on, stock 16-voice

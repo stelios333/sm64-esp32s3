@@ -498,6 +498,64 @@ threshold can be relaxed.
 
 ---
 
+## D19 — Every long-running core-0 task must block; the scanout yields too
+
+**Decided (2026-12-01): `push_task()` calls `vTaskDelay(1)` after every pushed
+frame, and the I2S feeder yields a tick if a write makes no progress.**
+
+The file-select screen rebooted on the task watchdog (`bench/RESULTS.md`,
+2026-12-01). It was the same failure shape as D18 on a different task: IDLE0
+on core 0 did not run for 5 s. `disp_push` (priority 2) always had a queued
+frame because that screen renders faster than the panel can be fed, and
+LovyanGFX's 512-byte DMA chunk loop busy-waits on `SPI_USR` with no blocking
+point. The task therefore stayed runnable for the whole screen.
+
+- **Why yield rather than reprioritise:** putting `disp_push` below IDLE0 would
+  time-slice it against the idle task and halve the panel rate; putting the
+  game or input above it would preempt the transfer. The transfer itself has no
+  useful blocking point inside LovyanGFX, so the task must yield between jobs.
+- **Cost:** <=1 ms per displayed frame, <=6 % of the 15.5 ms 320x240 push. The
+  30-frame title build is unchanged within noise (36.1 -> 36.2 ms engine) and
+  the checksum is identical.
+- **Switch:** `ESP_DISPLAY_PUSH_YIELD_MS` (default 1, 0 reproduces the old
+  behaviour) in `esp_display.cpp`.
+- **Feeder:** the `vTaskDelay(1)` on a zero-progress `i2s_channel_write` is a
+  safety net, not the observed cause; without it a stopped channel would be a
+  tight priority-3 retry loop.
+
+**Not the audio synth.** On that screen the mixer was at <=10 voices,
+10-20 ms per kick, `slow 0`, and the core dump showed `audio_synth` blocked on
+its kick semaphore. The sample rate was not lowered; 22.05 kHz remains a
+future cost lever, not a watchdog fix.
+
+**Would change if:** LovyanGFX gains a blocking DMA path, or the scanout moves
+to a dedicated SPI/DMA engine that sleeps on completion.
+
+---
+
+## D20 — Held inputs come from the live matrix; the accumulator only catches taps
+
+**Decided (2026-12-01): `esp_input_read()` ORs the last polled key matrix into
+the frame's key word, and keeps the 20 ms accumulator only for taps that begin
+and end between polls.**
+
+A held jump key bounced (release+press every frame) in areas whose frame time
+was shorter than the 20 ms input poll. The accumulator was cleared by one
+frame's read and not re-filled until the next poll, so the following frame saw
+the key up and the one after that saw it down again.
+
+- The live matrix is one aligned 32-bit load and is already the level state the
+  engine wants; the accumulator still catches a tap that is gone before the
+  next poll.
+- The volume-key edge detection uses the same ORed word, so a held key still
+  steps volume once (`s_action_prev` remembers it).
+- **Rejected:** polling faster (more I2C bus time on core 0 for the same
+  level information), and latching the last state in the engine (an engine
+  change, and it loses short taps).
+- The user confirmed holding jump is now one jump after the change.
+
+---
+
 ## Open questions I could not answer offline
 
 1. **Does an ESP32-S3 SM64 port already exist?** A forum post claims an

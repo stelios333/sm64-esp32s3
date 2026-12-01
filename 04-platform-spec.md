@@ -125,6 +125,15 @@ Cost: one extra 300 KB framebuffer in PSRAM (`gfx_soft.c` allocates two, and
 only allocates the second when `ENABLE_DISPLAY` is set). Nothing else — the
 staging buffers are gone, see below.
 
+**The push task must yield (2026-12-01).** On the file-select screen the game
+renders faster than the panel is fed, so `disp_push` always has a queued frame.
+LovyanGFX's 512-byte DMA chunks busy-wait on the SPI register inside one push,
+so the task had no blocking point and IDLE0 on core 0 starved for 5 s: task
+watchdog (`bench/RESULTS.md`, D19). `push_task()` now does `vTaskDelay(1)` at
+the end of every job (`ESP_DISPLAY_PUSH_YIELD_MS`, default 1; 0 reproduces the
+old behaviour). The cost is <=1 ms per displayed frame and the 30-frame image
+is unchanged. The same rule applies to any future long-running core-0 task.
+
 **RGB565 removed both halves of the scanout's memory traffic (2026-11-29).**
 Writing RGB565 from the rasteriser deleted the conversion pass, and then the
 staging copy that remained was moving exactly the bytes it was about to send,
@@ -237,6 +246,10 @@ Three constraints from the hardware, all of them measured on the board:
    entirely between two frames. The input task therefore `OR`s every key it
    sees into one accumulator word, and the frame's read *exchanges* it to
    zero. A key pressed and released inside one frame is still caught.
+   The frame's key word is the accumulator **OR the live polled matrix**: when
+   a frame is shorter than the 20 ms poll, the accumulator alone made a held
+   key look released for one frame and pressed again on the next (a held jump
+   bounced). The accumulator is now only for taps shorter than a poll. D20.
 3. **The trackball's contacts bounce and a frame is far apart.** Pulses are
    counted in GPIO interrupts (not sampled), debounced at 4 ms per direction,
    and turned into a decaying **hold of the C button**, because
@@ -500,10 +513,10 @@ use `double` at all.
 | Task | Core | Priority | Stack | Notes |
 |---|---|---|---|---|
 | audio synth | 0 | 4 | 6 KB | `create_next_audio_buffer`, kicked/joined in `exec_display_list` |
-| audio out | 0 | 3 | 2 KB | ring -> I2S DMA (`i2s_channel_write`) |
+| audio out | 0 | 3 | 2 KB | ring -> I2S DMA; yields on a zero-progress write |
 | input | 0 | 1 | 3 KB | polls at 50 Hz; below scanout on purpose |
 | game + raster | 1 | 1 | 8 KB | Arduino `loopTask`; no helper band |
-| scanout | 0 | 2 | 3 KB | SPI DMA |
+| scanout | 0 | 2 | 3 KB | SPI DMA; yields one tick per pushed frame (D19) |
 
 Input is on **core 0 and below scanout**, which is the opposite of the
 original plan (*core 1, priority 3, 500 Hz*) and was changed because it was

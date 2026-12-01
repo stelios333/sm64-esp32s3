@@ -172,6 +172,10 @@ static void audio_feed_task(void *) {
                                                   &written, 1000);
                 done += written;
                 if (err != ESP_OK && written == 0) {
+                    // Never retry in a tight loop: a stopped channel would
+                    // otherwise keep this priority-3 task runnable on core 0
+                    // and starve IDLE0 into a task-watchdog abort.
+                    vTaskDelay(1);
                     break;   // channel stopped; drop the rest of this chunk
                 }
             }

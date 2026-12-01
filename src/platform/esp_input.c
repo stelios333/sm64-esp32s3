@@ -517,7 +517,16 @@ void esp_input_read(uint16_t *buttons, int8_t *stick_x, int8_t *stick_y) {
     // Take everything the task has seen since the last frame, including keys
     // that were pressed and released between two polls. The exchange is
     // atomic against the task's fetch_or.
-    const uint32_t keys = __atomic_exchange_n(&s_accum_mask, 0, __ATOMIC_SEQ_CST);
+    //
+    // The accumulator alone is not enough for a held key: the task only
+    // re-adds it on each poll, so if the game runs faster than the 20 ms poll
+    // the frame between "accumulator cleared" and "next poll" sees the key up.
+    // That is a release+press to the engine, and a held jump key bounces.
+    // OR in the live matrix (one aligned 32-bit load) so a held key is always
+    // down; the accumulator then only supplies taps shorter than a poll.
+    const uint32_t held = __atomic_load_n(&s_key_mask, __ATOMIC_SEQ_CST);
+    const uint32_t keys =
+        __atomic_exchange_n(&s_accum_mask, 0, __ATOMIC_SEQ_CST) | held;
 
 #ifdef ESP_AUDIO
     // A press edge is one step. keys is the accumulated mask since the last
