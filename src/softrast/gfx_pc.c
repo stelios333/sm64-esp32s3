@@ -97,6 +97,7 @@ struct XYWidthHeight {
 
 struct LoadedVertex {
     float x, y, z, w;
+    float w_inv; // 1/w, computed once at load time (see gfx_sp_vertex)
     float u, v;
     struct RGBA color;
     uint8_t clip_rej;
@@ -226,12 +227,18 @@ static void gfx_flush(void) {
     }
 }
 
+// Inputs the bound program consumes. They depend only on the program, so they
+// are fetched once at bind time instead of once per triangle.
+static uint8_t rendering_num_inputs;
+static bool rendering_used_textures[2];
+
 static struct ShaderProgram *gfx_lookup_or_create_shader_program(uint32_t shader_id) {
     struct ShaderProgram *prg = gfx_rapi->lookup_shader(shader_id);
     if (prg == NULL) {
         gfx_rapi->unload_shader(rendering_state.shader_program);
         prg = gfx_rapi->create_and_load_new_shader(shader_id);
         rendering_state.shader_program = prg;
+        gfx_rapi->shader_get_info(prg, &rendering_num_inputs, rendering_used_textures);
     }
     return prg;
 }
@@ -670,8 +677,14 @@ static void gfx_sp_pop_matrix(uint32_t count) {
     }
 }
 
+// (4/3) / aspect, cached when the dimensions are set. The per-vertex divide
+// was one of three in the transform path; a cached reciprocal is not
+// bit-identical to the divide but the difference is far below a pixel, and
+// the frame checksum is unchanged (bench/RESULTS.md 2026-12-01).
+static float gfx_aspect_x_scale = 1.0f;
+
 static inline float gfx_adjust_x_for_aspect_ratio(float x) {
-    return x * (4.0f / 3.0f) / (float)gfx_current_dimensions.aspect_ratio;
+    return x * gfx_aspect_x_scale;
 }
 
 static void gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *vertices) {
@@ -757,10 +770,12 @@ static void gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
         d->y = y;
         d->z = z;
         d->w = w;
+        // One divide per vertex serves the cull and the VBO pack, which used
+        // to divide again for every use. The fog path below reuses it too.
+        d->w_inv = 1.f / w;
 
         if (configEnableFog && (rsp.geometry_mode & G_FOG)) {
-            w = (w == 0.f) ? 1.f / 0.001f : 1.f / w;
-            const float winv = w < 0.0f ? 32767.0f : w;
+            const float winv = w < 0.0f ? 32767.0f : (w == 0.f ? 1.f / 0.001f : d->w_inv);
             float fog_z = z * winv * rsp.fog_mul + rsp.fog_offset;
             if (fog_z < 0) fog_z = 0;
             if (fog_z > 255) fog_z = 255;
@@ -774,12 +789,23 @@ static void gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
 #ifdef ESP_FRAME_PROFILE
 // Measurement switch only (-DESP_FRAME_PROFILE): time in the per-vertex
 // transform/lighting path, so the display-list walk can be split into vertex
-// work and command decode. esp_timer is monotonic microseconds.
+// work and command decode.
+//
+// These hooks run once per command, so their own cost is part of the number
+// they report. esp_timer_get_time() takes a lock and costs ~2 us on this part;
+// two calls per triangle added ~10 ms per frame to the tri-setup bucket and
+// made the walk look a quarter larger than it is (bench/RESULTS.md
+// 2026-12-01). CCOUNT is a register read, so the hook is ~2 cycles.
+#include "esp_cpu.h"
+#define ESP_PROF_NOW() (esp_cpu_get_cycle_count())
+// CPU runs at 240 MHz. Round rather than truncate: these run thousands of
+// times per frame, and truncating every one would bias the bucket low.
+#define ESP_PROF_TO_US(cycles) (((uint32_t) (cycles) + 120u) / 240u)
 uint32_t esp_frame_vtx_us;
 static void gfx_sp_vertex_prof(size_t n_vertices, size_t dest_index, const Vtx *vertices) {
-    const int64_t t0 = esp_timer_get_time();
+    const uint32_t t0 = ESP_PROF_NOW();
     gfx_sp_vertex(n_vertices, dest_index, vertices);
-    esp_frame_vtx_us += (uint32_t) (esp_timer_get_time() - t0);
+    esp_frame_vtx_us += ESP_PROF_TO_US(ESP_PROF_NOW() - t0);
 }
 #define GFX_SP_VERTEX(n, d, v) gfx_sp_vertex_prof((n), (d), (v))
 #else
@@ -814,6 +840,7 @@ static inline struct ColorCombiner *gfx_pick_combiner(bool *out_use_fog, bool *o
         gfx_rapi->unload_shader(rendering_state.shader_program);
         gfx_rapi->load_shader(prg);
         rendering_state.shader_program = prg;
+        gfx_rapi->shader_get_info(prg, &rendering_num_inputs, rendering_used_textures);
     }
     if (use_alpha != rendering_state.alpha_blend) {
         gfx_flush();
@@ -885,11 +912,11 @@ static inline void gfx_push_triangle(const struct LoadedVertex *restrict v1, con
         rdp.viewport_or_scissor_changed = false;
     }
 
-    uint8_t num_inputs;
-    bool used_textures[2], use_fog, use_alpha;
+    bool use_fog, use_alpha;
 
     struct ColorCombiner *comb = gfx_pick_combiner(&use_fog, &use_alpha);
-    gfx_rapi->shader_get_info(rendering_state.shader_program, &num_inputs, used_textures);
+    const uint8_t num_inputs = rendering_num_inputs;
+    const bool *used_textures = rendering_used_textures;
 
     const bool linear_filter = configFiltering && (rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
     const bool use_texture = gfx_update_textures(used_textures, linear_filter);
@@ -900,10 +927,22 @@ static inline void gfx_push_triangle(const struct LoadedVertex *restrict v1, con
     const bool z_is_from_0_to_1 = gfx_rapi->z_is_from_0_to_1();
 #endif
 
+    // Texture coordinates: u and v are divided by the tile size, which is a
+    // power of two for every SM64 texture. 1/2^k is exact, so the reciprocal
+    // is bit-identical to the divide; keep the divide as the fallback for any
+    // odd tile. The tile origin and filter test are per-triangle constants.
+    const float u_origin = (float) (rdp.texture_tile.uls * 8);
+    const float v_origin = (float) (rdp.texture_tile.ult * 8);
+    const bool linear_filter_add = (rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT;
+    const bool tex_w_pow2 = (tex_width & (tex_width - 1)) == 0;
+    const bool tex_h_pow2 = (tex_height & (tex_height - 1)) == 0;
+    const float tex_w_rcp = tex_w_pow2 ? 1.f / (float) tex_width : 0.f;
+    const float tex_h_rcp = tex_h_pow2 ? 1.f / (float) tex_height : 0.f;
+
     for (int i = 0; i < 3; i++) {
 #ifdef GFX_W_PREMULT
         const float w = v_arr[i]->w;
-        const float w_inv = 1.f / w;
+        const float w_inv = v_arr[i]->w_inv;
         buf_vbo[buf_vbo_len++] = v_arr[i]->x * w_inv;
         buf_vbo[buf_vbo_len++] = v_arr[i]->y * w_inv;
         buf_vbo[buf_vbo_len++] = (v_arr[i]->z + w) * 0.5f * w_inv;
@@ -920,15 +959,17 @@ static inline void gfx_push_triangle(const struct LoadedVertex *restrict v1, con
 #endif
 
         if (use_texture) {
-            float u = (v_arr[i]->u - rdp.texture_tile.uls * 8) / 32.0f;
-            float v = (v_arr[i]->v - rdp.texture_tile.ult * 8) / 32.0f;
-            if ((rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) {
+            float u = (v_arr[i]->u - u_origin) / 32.0f;
+            float v = (v_arr[i]->v - v_origin) / 32.0f;
+            if (linear_filter_add) {
                 // Linear filter adds 0.5f to the coordinates
                 u += 0.5f;
                 v += 0.5f;
             }
-            buf_vbo[buf_vbo_len++] = GFX_OUT_PROP(u / tex_width);
-            buf_vbo[buf_vbo_len++] = GFX_OUT_PROP(v / tex_height);
+            u = tex_w_pow2 ? u * tex_w_rcp : u / tex_width;
+            v = tex_h_pow2 ? v * tex_h_rcp : v / tex_height;
+            buf_vbo[buf_vbo_len++] = GFX_OUT_PROP(u);
+            buf_vbo[buf_vbo_len++] = GFX_OUT_PROP(v);
         }
 
         if (use_fog) {
@@ -1053,6 +1094,7 @@ static inline bool gfx_clip_triangle(struct LoadedVertex *v1, struct LoadedVerte
                     xv->y = flerp(vthis->y, vnext->y, t);
                     xv->z = flerp(vthis->z, vnext->z, t);
                     xv->w = flerp(vthis->w, vnext->w, t);
+                    xv->w_inv = 1.f / xv->w;
                     xv->u = flerp(vthis->u, vnext->u, t);
                     xv->v = flerp(vthis->v, vnext->v, t);
                     xv->color = rgba_lerp(vthis->color, vnext->color, t);
@@ -1063,6 +1105,7 @@ static inline bool gfx_clip_triangle(struct LoadedVertex *v1, struct LoadedVerte
                     xv->y = flerp(vnext->y, vthis->y, t);
                     xv->z = flerp(vnext->z, vthis->z, t);
                     xv->w = flerp(vnext->w, vthis->w, t);
+                    xv->w_inv = 1.f / xv->w;
                     xv->u = flerp(vnext->u, vthis->u, t);
                     xv->v = flerp(vnext->v, vthis->v, t);
                     xv->color = rgba_lerp(vnext->color, vthis->color, t);
@@ -1100,10 +1143,13 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
     }
 
     if ((rsp.geometry_mode & G_CULL_BOTH) != 0) {
-        float dx1 = v1->x / (v1->w) - v2->x / (v2->w);
-        float dy1 = v1->y / (v1->w) - v2->y / (v2->w);
-        float dx2 = v3->x / (v3->w) - v2->x / (v2->w);
-        float dy2 = v3->y / (v3->w) - v2->y / (v2->w);
+        // Projected (NDC) positions from the 1/w cached at load time: eight
+        // divides per triangle became eight multiplies. Only the sign of the
+        // cross product is used, so the extra 1-ulp rounding is immaterial.
+        float dx1 = v1->x * v1->w_inv - v2->x * v2->w_inv;
+        float dy1 = v1->y * v1->w_inv - v2->y * v2->w_inv;
+        float dx2 = v3->x * v3->w_inv - v2->x * v2->w_inv;
+        float dy2 = v3->y * v3->w_inv - v2->y * v2->w_inv;
         float cross = dx1 * dy2 - dy1 * dx2;
 
         if ((v1->w < 0) ^ (v2->w < 0) ^ (v3->w < 0)) {
@@ -1138,12 +1184,12 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
 extern uint32_t esp_soft_raster_us;
 uint32_t esp_frame_tri_us;
 static void gfx_sp_tri1_prof(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
-    const int64_t t0 = esp_timer_get_time();
+    const uint32_t t0 = ESP_PROF_NOW();
     const uint32_t r0 = esp_soft_raster_us;
     gfx_sp_tri1(vtx1_idx, vtx2_idx, vtx3_idx);
     // gfx_push_triangle() can flush an earlier batch; that raster time is
     // already counted in esp_soft_raster_us, so subtract it here.
-    esp_frame_tri_us += (uint32_t) (esp_timer_get_time() - t0)
+    esp_frame_tri_us += ESP_PROF_TO_US(ESP_PROF_NOW() - t0)
                         - (esp_soft_raster_us - r0);
 }
 #define GFX_SP_TRI1(a, b, c) gfx_sp_tri1_prof((a), (b), (c))
@@ -1447,21 +1493,25 @@ static void gfx_draw_rectangle(int32_t ulx, int32_t uly, int32_t lrx, int32_t lr
     ul->y = ulyf;
     ul->z = -1.0f;
     ul->w = 1.0f;
+    ul->w_inv = 1.0f;
 
     ll->x = ulxf;
     ll->y = lryf;
     ll->z = -1.0f;
     ll->w = 1.0f;
+    ll->w_inv = 1.0f;
 
     lr->x = lrxf;
     lr->y = lryf;
     lr->z = -1.0f;
     lr->w = 1.0f;
+    lr->w_inv = 1.0f;
 
     ur->x = lrxf;
     ur->y = ulyf;
     ur->z = -1.0f;
     ur->w = 1.0f;
+    ur->w_inv = 1.0f;
 
     // The coordinates for texture rectangle shall bypass the viewport setting
     struct XYWidthHeight default_viewport = {0, 0, gfx_current_dimensions.width, gfx_current_dimensions.height};
@@ -1913,6 +1963,7 @@ void gfx_start_frame(void) {
     inv_ratio_x = (float)SCREEN_WIDTH / (float)gfx_current_dimensions.width;
     inv_ratio_y = (float)SCREEN_HEIGHT / (float)gfx_current_dimensions.height;
     gfx_current_dimensions.aspect_ratio = (float)gfx_current_dimensions.width / (float)gfx_current_dimensions.height;
+    gfx_aspect_x_scale = (4.0f / 3.0f) / gfx_current_dimensions.aspect_ratio;
 }
 
 void gfx_run(Gfx *commands) {

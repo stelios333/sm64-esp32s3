@@ -298,6 +298,36 @@ void platform_frame_done(void) {
         sLastRasterUs = esp_soft_raster_us;
         ESP_LOG("[sm64] frame %u us=%u rast=%u\n", (unsigned) sFrameNo,
                 (unsigned) frame_us, (unsigned) raster_us);
+#ifdef ESP_FRAME_PROFILE
+        // Same buckets as the 30-frame summary, as a per-frame average over
+        // the report window, so a free-run A/B shows the walk split without
+        // ending the run. The counters are cumulative; take deltas.
+        {
+            static uint32_t last_gfx, last_rast, last_clr, last_fill;
+            static uint32_t last_vtx, last_tri;
+            const uint32_t n = SM64_REPORT_EVERY;
+            const uint32_t gfx = (esp_frame_gfx_us - last_gfx) / n;
+            const uint32_t rast = (esp_frame_rast_us - last_rast) / n;
+            const uint32_t clr = (esp_frame_clear_us - last_clr) / n;
+            const uint32_t fill = (esp_frame_fill_us - last_fill) / n;
+            const uint32_t vtx = (esp_frame_vtx_us - last_vtx) / n;
+            const uint32_t tri = (esp_frame_tri_us - last_tri) / n;
+            last_gfx = esp_frame_gfx_us;
+            last_rast = esp_frame_rast_us;
+            last_clr = esp_frame_clear_us;
+            last_fill = esp_frame_fill_us;
+            last_vtx = esp_frame_vtx_us;
+            last_tri = esp_frame_tri_us;
+            const uint32_t walk = gfx > rast + clr + fill ? gfx - rast - clr - fill : 0;
+            const uint32_t logic = frame_us > gfx ? frame_us - gfx : 0;
+            const uint32_t decode = walk > vtx + tri ? walk - vtx - tri : 0;
+            ESP_LOG("[prof] raster %u, clear %u, fill %u, walk %u "
+                    "(vertex %u, tri %u, decode %u), logic %u\n",
+                    (unsigned) rast, (unsigned) clr, (unsigned) fill,
+                    (unsigned) walk, (unsigned) vtx, (unsigned) tri,
+                    (unsigned) decode, (unsigned) logic);
+        }
+#endif
 #ifdef ESP_AUDIO
         // Cumulative averages: by frame 60 the startup bank load is amortised.
         ESP_LOG("[audio] avg synth %u us, start %u us, end %u us, core %d, game %u us, join %u us\n",

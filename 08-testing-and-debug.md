@@ -608,6 +608,12 @@ Measured on the board (30 frames, 320×240):
 | no flag | title screen at frame 30 | 64.3 ms | 39.3 ms | `23795095` |
 | `LEVEL_BOB` | Bob-omb Battlefield | **213.3 ms** | **170.3 ms** | `5b1965b5` |
 
+Both rows are 30-frame averages from boot, which is what the checksum needs;
+they include the texture-cache warm-up and run ~4 % slower than a free-run
+median of the same build (320×240 raster: 170.3 here, 161.3 free-running). Use
+these rows for scene identity, not as the frame budget - that lives in
+`bench/RESULTS.md` and `04-platform-spec.md` §5.
+
 The flag-off row reproduces the existing reference checksum exactly, so the
 replacement entry script is faithful. Bob-omb Battlefield is a real level — 1047
 triangles and 220 k fragments per frame, 93 % of them textured — and costs about
@@ -1012,9 +1018,32 @@ accumulator is only for taps. D20. Holding a key should produce exactly one
 - `ops` is the per-frame display-list opcode histogram (`G_VTX=0x01`,
   `G_TRI1=0x05`, `G_TRI2=0x06`, `G_MTX=0xda`, ...).
 
-The timer hooks add ~2.7 % to the frame (about 5 ms in BOB), so use the
-default build for absolute timing and this switch for attribution. It does not
-change the image; the 30-frame checksum stays `5b1965b5`.
+**The hooks read CCOUNT, not the microsecond timer.** They run once per
+command, so their own cost lands in the number they report.
+`esp_timer_get_time()` takes a lock and costs ~2 µs here; two calls per
+triangle over ~2450 G_TRI1 commands is ~10 ms/frame of pure hook, which used
+to be charged to `tri setup` (the bucket read 15-19 ms when the work was ~8 ms).
+`esp_cpu_get_cycle_count()` is a register read, and cycles are converted with
+round-to-nearest so thousands of hooks do not bias the bucket. With this, the
+four buckets add up to the reported frame, which is the sanity check to run:
+
+```
+160x2, audio, BOB free-run:
+[sm64] frame 780 us=107203 rast=...
+[prof] raster 62781, clear 1895, fill 0, walk 28934 (vertex 9314, tri 13084,
+       decode 6544), logic 13119          -> sums to 107203
+```
+
+The instrumentation is still not free - the profiled build is ~3 ms (~3 %)
+slower than the default one from code layout and the per-command counters - so
+use the default build for absolute timing and this switch for attribution. It
+does not change the image; the checksums stay `5b1965b5` / `16dc3537`.
+
+**Free-run reports carry the same split.** When `SM64_FRAMES == 0` the report
+prints a `[prof]` line every `SM64_REPORT_EVERY` frames, as a per-frame average
+over the window (cumulative counters, deltas taken in `main.cpp`). That is the
+way to A/B the walk without ending the run after 30 frames: 30-frame averages
+include the startup transients, free-run medians spread over 40+ windows do not.
 
 ```
 PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_FRAME_PROFILE" \

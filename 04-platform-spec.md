@@ -511,12 +511,32 @@ so nothing is copied to RAM.
 
 ## 5. Timing
 
-**Measured frame budget (2026-12-01, BOB, 320x240):** scanline raster 170.0 ms,
-display-list walk 26.5 ms (15.0 triangle setup + 8.3 vertex + 7.8 command
-decode), depth clear + sky fill 5.5 ms, game logic 12.0 ms. The 15.9 ms SPI
-push is fully hidden behind the frame. The walk is measured with
-`-DESP_FRAME_PROFILE` (`08-testing-and-debug.md` §5.ai), not inferred; the
-default build checksums `5b1965b5`. See `bench/RESULTS.md`.
+**Measured frame budget** (`-DESP_FRAME_PROFILE`, BOB, free-run medians,
+2026-12-01 after the front-end change of D23):
+
+| bucket | 320×240, silent | 160×2, audio 22.05 kHz |
+|---|---|---|
+| scanline raster | 161.3 ms | 62.8 ms |
+| depth clear + sky fill | 5.1 ms | 1.9 ms |
+| display-list walk | 25.9 ms | 28.9 ms |
+| - vertex transform/lighting | 8.4 | 9.3 |
+| - triangle setup (cull + VBO pack + clip) | 10.7 | 13.1 |
+| - command decode | 6.8 | 6.5 |
+| game logic | 10.3 ms | 13.1 ms |
+| **frame** | **202.9 ms** | **107.2 ms** |
+
+The instrumented builds are ~1-3 % slower than the default ones (code layout
+plus the per-command counters), and a 30-frame run from boot is ~4 % slower
+again because it charges the texture-cache warm-up to the frame (`170.0` was
+the old 30-frame raster figure at 320×240). Use free-run medians for renderer
+A/Bs and 30-frame runs for checksums (`5b1965b5` at 320×240, `16dc3537` at
+160×2). The 15.9 ms SPI push is fully hidden behind the frame. See
+`bench/RESULTS.md` and D21/D23.
+
+> Before D23 these hooks used `esp_timer_get_time()`, ~2 µs per call, which put
+> ~10 ms/frame of hook cost into "triangle setup" and made the walk look a
+> quarter larger than it is. The buckets are CCOUNT-based now and add up to the
+> reported frame, which is the check to make before trusting a split.
 
 `GfxWindowManagerAPI.get_time()` returns seconds as `double`. Implement as:
 

@@ -430,6 +430,13 @@ front-end work with 12 ms of objects/physics. Timing `gfx_sp_vertex()` and
 vertex transform/lighting and 7.8 ms command decode**. That is renderer work
 and it is now a target.
 
+> **Correction (2026-12-01):** those three numbers were taken with
+> `esp_timer_get_time()` hooks, which cost ~2 µs per call; two per G_TRI1 is
+> ~10 ms/frame charged to "tri setup". The corrected split at 160×2 is vertex
+> 9.3, tri setup 13.1, decode 6.5 (see the front-end status at the end), and
+> the walk is ~29 ms, not 37. Treat the older per-command figures as relative
+> only.
+
 The census says **96 % of passing fragments use a blend plotter**, but a
 bit-identical "skip the destination read at alpha 255" build measured 169.8 ms
 against 170.0 ms. The 47.3 ms plotter cost is the store/traffic, not the read.
@@ -437,44 +444,46 @@ The switch stays behind `-DESP_SOFT_OPAQUE_FASTPATH` as the negative result.
 
 ## Next, in order
 
-1. **Pick the target, because the lever changes with it.** At 320×240 the
-   raster is 80 % of the frame and the dual-core band split is the biggest
-   lever. At 160×2 (the play mode) the raster is 56 % and the display-list walk
-   is **31 %**: the same 1047 triangles over a quarter of the pixels, so the
-   front end is amortised over fewer fragments. If 160×2 is the target, do
-   (2) before (3).
-2. **Per-triangle setup + vertex (the front end).** Measured 15.0 + 8.3 ms at
-   320×240 (instrumented run; about 5 ms of the frame is timer overhead, mostly
-   in the per-triangle hook), and 19.0 + 10.0 ms in the 160×2 profile (also
-   inflated by audio/PSRAM contention). First split `gfx_push_triangle` (edge/w setup vs shader/texture
-   bind) and `gfx_sp_vertex` (matrix vs lighting), then attack the float
-   divides in setup and the per-light dot products. Helps both resolutions and
-   is lower risk than a full rasteriser rewrite.
-3. **Dual-core band split (item 9).** At 320×240 core 1 does 170 ms raster +
-   26.5 ms walk + 12 ms logic while core 0 does only the 16 ms push. A balanced
-   two-band split projects to roughly **128–135 ms/frame (7.5–8 fps)** without a
-   rasteriser rewrite; that is a projection, not a measurement. Split z and
-   clear by band too, and expect ~10 % PSRAM contention between the cores. At
-   160×2 core 0 already runs the audio synth (37.7 ms/frame at 22.05 kHz) and
-   an 80 ms-wall scanout, so the split has much less free core-0 time there.
-4. **Banded internal-RAM framebuffer + z (item 10).** The 47.3 ms plotter and
+1. **Dual-core band split (item 9) at 320×240 — now the biggest lever.** Core 1
+   does the 161 ms raster + 26 ms walk + 10 ms logic (measured free-run split)
+   while core 0 does only the 16 ms push. Splitting the raster evenly puts ~81
+   ms on each core, so the main core would run ~81 + 26 + 10 = **117 ms**
+   (measured 199 ms today) - a projection, not a measurement, and it ignores
+   the PSRAM contention the two bands would create. Split z and clear by band too, and expect ~10 % PSRAM
+   contention between the cores. At 160×2 core 0 already runs the audio synth
+   (37.7 ms/frame at 22.05 kHz) and an 80 ms-wall scanout, so the split has much
+   less free core-0 time there.
+2. ~~Per-triangle setup + vertex (the front end)~~ — **done 2026-12-01**: 1/w
+   cached per vertex, exact tile-size reciprocals, cached aspect scale, shader
+   inputs cached at bind. Measured **-3.9 ms at 320×240 (-1.9 %)**, -2.4 ms at
+   160×2 silent, -1.4 ms in the 160×2 audio play build. Bit-identical checksums
+   at both resolutions. The walk was also found to be ~12 ms cheaper than the
+   old profile claimed: the profiler's per-triangle hook cost ~2 µs per call.
+   See the status below.
+3. **Banded internal-RAM framebuffer + z (item 10).** The 47.3 ms plotter and
    the z traffic are PSRAM latency/bandwidth; the read fast path proved the
    problem is not the read alone. A 320×24 or 320×32 band (fb + z = 30–40 KB)
    fits the ~71 KB internal free at boot. Render the band in internal SRAM and
    stream it out linearly. This is the way to beat the store cost, and it
    composes with the band split only if the two cores use smaller bands
    (2 × 320×16 × 4 B ≈ 40 KB).
-5. **Texture coordinate DDA.** 34.4 of the texture path's 56.2 ms is
+4. **Texture coordinate DDA.** 34.4 of the texture path's 56.2 ms is
    `u*fw`, `v*fh`, float→int and the wrap switch. A 16.16 integer DDA is a much
    narrower change than the rejected full Q16.16 inner loop (D4) and targets
    16 % of the 320×240 frame. Measure before touching the texel format: the load
    is only 9.5 ms.
-6. **Resolution (D3).** BOB at 160×2 is measured at 87–90 ms silent and
-   105.6 ms mean with audio at 22.05 kHz (111.1 ms at 32 kHz, D22). The walk +
-   game logic floor (~50 ms in the profile) does not
-   scale with resolution, so lower resolutions buy less than the pixel ratio
-   suggests. 240×180 BOB still needs its own measurement; the title-screen
-   numbers are not a substitute.
+5. **Software-pipeline the vertex stream.** The front end is now 22 ms at
+   160×2 (vertex 9.3, tri setup 13.1) with only a 12-multiply transform per
+   vertex, so it is dominated by loads/stores and PSRAM latency, not
+   arithmetic. Loading the next `Vtx` while shading the current one is the only
+   remaining idea of size there; unmeasured, and `-Ofast` may already schedule
+   most of it.
+6. **Resolution (D3).** BOB at 160×2 is measured at 85.5 ms silent (after the
+   front-end change) and 104.3 ms mean with audio at 22.05 kHz (111.1 ms at
+   32 kHz, D22). The walk + game logic floor (~42 ms in the corrected profile)
+   does not scale with resolution, so lower resolutions buy less than the pixel
+   ratio suggests. 240×180 BOB still needs its own measurement; the
+   title-screen numbers are not a substitute.
 7. **Clear.** 5.2 ms at 320×240 is a streaming write at the bus limit; DMA was
    measured slower. Only a banded or tagged z-buffer changes this.
 
@@ -509,3 +518,43 @@ At 32 kHz they still evaluate to 544/528, so the A/B isolates the rate.
 This does not change the renderer ranking below: at 160×2 the walk is still
 31 % of the frame, at 320×240 the raster is still 80 %, and the band split's
 core-0 budget just got ~14 ms of synth time back.
+
+
+---
+
+# Status — renderer front end: 1/w per vertex, hoisted divides (2026-12-01)
+
+Move 2 of the plan. The front end transformed **4034 vertices**, took **~2450
+G_TRI1** commands and pushed **~1060 triangles** per BOB frame; the divides it
+spent were about 33 000 per frame (19.6k in the cull, 6.4k on texture
+coordinates, 3.2k on 1/w, 4k on the aspect ratio). Float division is a
+`__divsf3` ROM call at ~30 cycles, so this was worth removing.
+
+- `LoadedVertex` carries `w_inv`, computed once beside `w` (and for clip-fan
+  vertices when they are built). The cull's eight divides per triangle became
+  eight multiplies; only the cross product's sign is used, so the 1-ulp change
+  cannot move a pixel. The VBO pack reuses it instead of dividing.
+- `u/tex_width` and `v/tex_height` use an exact reciprocal when the tile size is
+  a power of two - every SM64 texture - and divide otherwise, so the result is
+  bit-identical either way. The reciprocal, the tile origin and the linear-
+  filter test are hoisted out of the per-vertex loop.
+- The aspect-ratio divide per vertex became a cached reciprocal. At 4:3 (both
+  shipping resolutions) it is exactly 1.0, so nothing changes numerically.
+- The fog path reuses `w_inv` instead of dividing again.
+- `shader_get_info()` is called when the program is bound, not per triangle.
+
+Measured A/B on the board, free-run BOB, no input: **320×240 202.85 -> 198.93 ms
+(-3.9 ms, -1.9 %)**, 160×2 silent 87.86 -> 85.48 (-2.4 ms), 160×2 with audio
+105.76 -> 104.34 (-1.4 ms). Checksums unchanged (`5b1965b5`, `16dc3537`). The
+raster was unchanged in every pair, so nothing leaked into the scanline path.
+Full table and method: `bench/RESULTS.md` 2026-12-01.
+
+**The old walk split was partly profiler overhead.** D21's hooks used
+`esp_timer_get_time()`, which costs ~2 µs per call here; two calls per triangle
+put ~10 ms/frame into the "tri setup" bucket. The hooks now use CCOUNT and the
+buckets add up to the frame. Corrected 160×2 audio profile: raster 62.8,
+clear 1.9, walk 28.9 (vertex 9.3, tri setup 13.1, decode 6.5), logic 13.1.
+The front end is therefore ~22 ms of a 104 ms frame, not ~30 ms, and the
+tri-setup work that the change removed was ~1.7 ms, not the 3.5 ms the old
+bucket suggested. Anything ranked from the old D21 numbers should be
+re-checked against the corrected split.

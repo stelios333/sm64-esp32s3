@@ -581,6 +581,13 @@ split.
 - **Cost:** the switch adds ~2 timer reads per vertex and per triangle
   (+2.7 % frame time), so it is for attribution, not absolute timing. The
   default build is unchanged and still checksums `5b1965b5`.
+- **Superseded in part (D23):** those hooks were `esp_timer_get_time()`, which
+  costs ~2 µs per call here; with two calls per G_TRI1 that is ~10 ms/frame
+  charged to "tri setup". The hooks now read CCOUNT and the buckets add up to
+  the frame. Corrected 160×2 split: raster 62.8, walk 28.9 (vertex 9.3, tri
+  setup 13.1, decode 6.5), logic 13.1 - the walk is ~29 ms (27 %), not 37 ms
+  (31 %). The ratio is still the point: the front end does not scale with
+  pixels.
 - **Opaque blend read fast path rejected:** `-DESP_SOFT_OPAQUE_FASTPATH` is
   bit-identical (checksum `5b1965b5`) but measures 169.8 ms against 170.0 ms
   raster. The 47.3 ms plotter cost is the store/traffic, so the next attack is
@@ -623,6 +630,57 @@ the 80 ms-wall scanout. Ring drops and slow kicks stay at 0.
 **Would change if:** a listening test finds the resampling audible on the
 speaker (it should not), or if a future renderer change makes the synth the
 critical path (then `-DESP_AUDIO_NO_REVERB` has the next 13 %).
+
+---
+
+## D23 — The front end caches 1/w per vertex, and the profiler counts cycles
+
+**Decided (2026-12-01): `LoadedVertex` stores `w_inv`; the texture-size and
+aspect divides are hoisted or replaced by exact reciprocals; and the
+`-DESP_FRAME_PROFILE` per-command hooks read CCOUNT, not `esp_timer_get_time()`.**
+
+The renderer front end (transform + cull + per-triangle setup) was the first
+target for the 160×2 play mode. Profiling it properly showed two things:
+
+- **The work was divides.** Per BOB frame the path transformed 4034 vertices,
+  took ~2450 G_TRI1 commands and pushed ~1060 triangles, spending ~33 000 float
+  divides: 19.6k in the space-screen cull (`x/w`, `y/w` for three vertices),
+  6.4k on `u/tex_width`, 3.2k on `1/w` in the VBO pack, 4.0k on the aspect
+  ratio. `__divsf3` is a ROM call at ~30 cycles, so the cull alone was 2.5 ms.
+  The cull is now eight multiplies against the cached 1/w (only the sign of the
+  cross product is used, so its 1-ulp rounding cannot change a pixel), and the
+  other divides are gone or replaced by exact reciprocals.
+- **The profiler was lying.** `esp_timer_get_time()` costs ~2 µs per call on
+  this part; two calls per triangle over ~2450 triangles is ~10 ms/frame that
+  the "tri setup" bucket blamed on the renderer. The hooks now read CCOUNT
+  (~2 cycles) and convert to µs, and the free-run report prints the same
+  buckets as the 30-frame summary.
+
+Measured A/B on the board (free-run BOB, no input): **320×240 202.85 →
+198.93 ms (−1.9 %)**, 160×2 silent 87.86 → 85.48 ms, 160×2 with audio 105.76 →
+104.34 ms (−1.3 %). Checksums unchanged at both resolutions
+(`5b1965b5`, `16dc3537`), so the change is bit-identical.
+
+- **Why the exact reciprocals are safe:** a tile size that is a power of two
+  has an exact reciprocal, so `u * (1/2^k)` is bit-identical to `u / 2^k`; the
+  code only takes that path when `(w & (w-1)) == 0` and divides otherwise. At
+  4:3 the aspect scale is exactly 1.0, so that one changes nothing at all in
+  the shipping resolutions.
+- **Why the play build gains least (1.4 ms vs 3.9 ms at 320×240):** it is the
+  only configuration running the synthesiser on core 0, and the front end is
+  the part that streams the vertex array out of PSRAM. The CPU-bound saving is
+  partly absorbed there. Not separated into its own experiment yet; the three
+  configurations also cover different numbers of game frames, so only each
+  pair is comparable.
+- **What is left:** the front end is ~22 ms of a 104 ms frame at 160×2. It is
+  now dominated by loads/stores, PSRAM latency and FPU dependency chains around
+  a 12-multiply transform, not arithmetic. Software-pipelining the vertex loads
+  is the only remaining idea of size, and it is unmeasured.
+
+**Would change if:** a change to `LoadedVertex` (it grew by 4 bytes) becomes
+awkward for a future geometry path, or if a resolution with a non-4:3 aspect
+becomes a shipping target - that is the one place where the cached scale is not
+bit-identical, so re-check the checksum there.
 
 ---
 

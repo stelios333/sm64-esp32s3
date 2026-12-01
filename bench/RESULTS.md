@@ -22,6 +22,128 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-01  Renderer front end: 1/w per vertex and hoisted divides, -1.9 % at 320x240
+
+Move 2 of the plan: the display-list walk. At 160x2 the walk is a third of the
+frame, and the plan's `[prof]` split said 15-19 ms of it was "per-triangle
+setup". Two things came out of this run: the front end was cheaper than that
+(it was mostly profiler overhead), and the parts that could be removed were the
+float divides, which are `__divsf3` ROM calls at ~30 cycles each.
+
+**What was actually recomputed.** Per frame in BOB at 160x2 the RSP path
+transforms **4034 vertices**, receives **~2450 G_TRI1 commands** and pushes
+**~1060 triangles** (so the screen-space cull rejects 57 %). The divides per
+frame were:
+
+| site | divides/frame | fix |
+|---|---|---|
+| `gfx_sp_tri1` cull: `x/w` for 6 components | ~19,600 | 1/w cached per vertex; eight multiplies |
+| VBO pack: `1/w` per vertex | 3,200 | reuse the cached 1/w |
+| VBO pack: `u/tex_width`, `v/tex_height` | 6,400 | exact reciprocal, hoisted per triangle |
+| `gfx_sp_vertex`: `(x*4/3)/aspect` | 4,034 | reciprocal cached when dimensions are set |
+| `gfx_sp_vertex`: fog `1/w` | fogged verts | reuse the cached 1/w |
+
+`LoadedVertex` now carries `w_inv`, computed once next to `w` (and for clipped
+vertices when the clip fan is built). The tile-size reciprocal is only used
+when the size is a power of two, which every SM64 texture is: 1/2^k is exact,
+so it is bit-identical to the divide; odd sizes still divide. The aspect
+reciprocal at 4:3 is exactly 1.0, so `x * 1.0f` is `x` - no numerical change
+there either. The cull now multiplies instead of dividing, and only the sign of
+the cross product is used, so its extra 1-ulp rounding cannot move a pixel.
+
+Also cached: `shader_get_info()` (num_inputs, used_textures) is called when the
+program is bound instead of once per triangle, and the tile origin, the filter
+test and the texture-size reciprocals are hoisted out of the per-vertex loop.
+
+**Board A/B, free-run BOB, no input, back-to-back builds in the same tree.**
+
+| configuration | frame mean | frame median | raster | delta |
+|---|---|---|---|---|
+| 320x240, silent | **202.85 ms** | 202.38 | 160.64 | |
+| 320x240, silent | **198.93 ms** | 199.28 | 160.27 | **-3.93 ms (-1.9 %)** |
+| 160x2, silent | **87.86 ms** | 88.02 | 50.01 | |
+| 160x2, silent | **85.48 ms** | 85.43 | 50.16 | **-2.38 ms (-2.7 %)** |
+| 160x2, audio 22.05 kHz | **105.76 ms** | 104.35 | 61.30 | |
+| 160x2, audio 22.05 kHz | **104.34 ms** | 103.12 | 61.37 | **-1.42 ms (-1.3 %)** |
+
+The raster buckets are unchanged within noise (-0.4 to +0.2 ms), so nothing in
+this change touched the scanline path. Two independent baseline runs at
+160x2 with audio (105.76 and 105.70 ms) put the run-to-run spread of the mean
+well under the 1.42 ms delta.
+
+The gain is smallest in the play build. That build is the only one running the
+audio synthesiser on core 0 (37.7 ms/frame of PSRAM traffic), and the front end
+is the part that reads the vertex stream from PSRAM, so the CPU-bound saving is
+partly absorbed there. The three configurations are *not* directly comparable
+to each other: the free-run captures cover different numbers of game frames
+(450 at 320x240, 1110 at 160x2), and SM64's scene evolves per frame, so
+compare each row only with its own pair.
+
+**Checksums are unchanged:** 160x2 `16dc3537`, 320x240 `5b1965b5`.
+
+### The walk split was a quarter profiler overhead
+
+The plan's D21 split timed `gfx_sp_vertex()` and `gfx_sp_tri1()` with
+`esp_timer_get_time()`, which takes a lock and costs **~2 us per call** on this
+part. Two calls per triangle over ~2450 triangles is **~10 ms/frame** charged
+to the "tri setup" bucket. Measured against a cycle-count probe, the true
+tri-setup work was ~8 ms, not 15-19 ms, and the published walk share (31 % of
+a 160x2 frame) was ~12 ms too high.
+
+The hooks now read CCOUNT (`esp_cpu_get_cycle_count()`, ~2 cycles) and convert
+to microseconds, and the free-run report prints the same buckets as the
+30-frame summary. The buckets then add up to the frame:
+
+```
+160x2, audio, BOB free-run, -DESP_FRAME_PROFILE, after this change:
+  frame 107.2 ms (profiled build; the unprofiled build is 104.3 ms)
+  raster 62.8   clear 1.9   walk 28.9   logic 13.1
+  walk = vertex 9.3 + tri setup 13.1 + decode 6.5
+
+320x240, silent, BOB free-run, after this change:
+  frame 202.9 ms   raster 161.3   clear 5.1   walk 25.9   logic 10.3
+  walk = vertex 8.4 + tri setup 10.7 + decode 6.8
+```
+
+So the front end costs 19-22 ms at both resolutions, while the raster differs
+by 98 ms: that is why the band split is the 320x240 lever and the front end was
+the 160x2 one. The 160x2 figure is 3 ms higher; that build is also the one
+running the synthesiser on core 0, and the front end is the part that streams
+the vertex array out of PSRAM, so audio contention is the likely cause. That
+is not separated into its own experiment.
+
+The 320x240 numbers also show how much of the old 213 ms budget was startup:
+the 30-frame average from boot charges the texture-cache warm-up to the frame
+(raster 170.0 then, 161.3 in a free-run median). Use free-run medians for
+renderer A/Bs; keep 30-frame runs for checksums.
+
+The old-hook A/B of the same change (same build method both sides) was
+walk 34.0 -> 33.1 ms, tri setup 16.9 -> 15.2, vertex 9.5 -> 9.8: the tri bucket
+fell 1.7 ms while vertex rose 0.3 ms (one extra divide per vertex, one fewer
+per fogged vertex). That is the change, without the profiler change mixed in.
+At 160x2 the front end is now ~22 ms of a 104 ms frame, and what is left is
+loads/stores and FPU dependency chains around a 12-multiply transform, plus the
+vertex stream's PSRAM latency - not arithmetic. Cutting that further means
+software-pipelining the vertex loads, which is not measured yet.
+
+Reproduce:
+
+```
+# A/B: front end (this change) at the reference resolution
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN" \
+    pio run -e tdeck-soft -t upload --upload-port /dev/ttyACM0
+
+# the play build, with audio
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+
+# and the silent 160x2 pair
+PLATFORMIO_BUILD_FLAGS="-UESP_AUDIO -DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN" \
+    pio run -e tdeck-soft-160x2 -t upload --upload-port /dev/ttyACM0
+```
+
+---
+
 ## 2026-12-01  Audio at 22.05 kHz: synthesis 27 % cheaper, frame mean ~5 % faster
 
 The synthesiser now runs at **22.05 kHz**, not 32 kHz (D22). The engine resamples
