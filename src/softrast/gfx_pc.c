@@ -5,6 +5,9 @@
 #include <string.h>
 #include <stdbool.h>
 #include <assert.h>
+#ifdef ESP_FRAME_PROFILE
+#include <esp_timer.h>
+#endif
 
 #ifndef _LANGUAGE_C
 #define _LANGUAGE_C
@@ -203,8 +206,19 @@ static size_t buf_vbo_num_tris;
 static struct GfxWindowManagerAPI *gfx_wapi;
 static struct GfxRenderingAPI *gfx_rapi;
 
+#ifdef ESP_FRAME_PROFILE
+// Display-list command mix, for attributing the walk (D21). Counters only;
+// they do not change the command path.
+uint32_t esp_frame_cmds;
+uint32_t esp_frame_flushes;
+uint32_t esp_frame_opcode[256];
+#endif
+
 static void gfx_flush(void) {
     if (buf_vbo_len > 0) {
+#ifdef ESP_FRAME_PROFILE
+        ++esp_frame_flushes;
+#endif
         int num = buf_vbo_num_tris;
         gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
         buf_vbo_len = 0;
@@ -757,6 +771,21 @@ static void gfx_sp_vertex(size_t n_vertices, size_t dest_index, const Vtx *verti
     }
 }
 
+#ifdef ESP_FRAME_PROFILE
+// Measurement switch only (-DESP_FRAME_PROFILE): time in the per-vertex
+// transform/lighting path, so the display-list walk can be split into vertex
+// work and command decode. esp_timer is monotonic microseconds.
+uint32_t esp_frame_vtx_us;
+static void gfx_sp_vertex_prof(size_t n_vertices, size_t dest_index, const Vtx *vertices) {
+    const int64_t t0 = esp_timer_get_time();
+    gfx_sp_vertex(n_vertices, dest_index, vertices);
+    esp_frame_vtx_us += (uint32_t) (esp_timer_get_time() - t0);
+}
+#define GFX_SP_VERTEX(n, d, v) gfx_sp_vertex_prof((n), (d), (v))
+#else
+#define GFX_SP_VERTEX(n, d, v) gfx_sp_vertex((n), (d), (v))
+#endif
+
 static inline struct ColorCombiner *gfx_pick_combiner(bool *out_use_fog, bool *out_use_alpha) {
     uint32_t cc_id = rdp.combine_mode;
 
@@ -1104,6 +1133,23 @@ static void gfx_sp_tri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
 
     gfx_push_triangle(v1, v2, v3);
 }
+
+#ifdef ESP_FRAME_PROFILE
+extern uint32_t esp_soft_raster_us;
+uint32_t esp_frame_tri_us;
+static void gfx_sp_tri1_prof(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx) {
+    const int64_t t0 = esp_timer_get_time();
+    const uint32_t r0 = esp_soft_raster_us;
+    gfx_sp_tri1(vtx1_idx, vtx2_idx, vtx3_idx);
+    // gfx_push_triangle() can flush an earlier batch; that raster time is
+    // already counted in esp_soft_raster_us, so subtract it here.
+    esp_frame_tri_us += (uint32_t) (esp_timer_get_time() - t0)
+                        - (esp_soft_raster_us - r0);
+}
+#define GFX_SP_TRI1(a, b, c) gfx_sp_tri1_prof((a), (b), (c))
+#else
+#define GFX_SP_TRI1(a, b, c) gfx_sp_tri1((a), (b), (c))
+#endif
 
 static void gfx_sp_geometry_mode(uint32_t clear, uint32_t set) {
     rsp.geometry_mode &= ~clear;
@@ -1571,6 +1617,10 @@ static inline void *seg_addr(uintptr_t w1) {
 static void gfx_run_dl(Gfx* cmd) {
     for (;;) {
         uint32_t opcode = cmd->words.w0 >> 24;
+#ifdef ESP_FRAME_PROFILE
+        ++esp_frame_cmds;
+        ++esp_frame_opcode[opcode & 0xFF];
+#endif
 
         switch (opcode) {
             // RSP commands:
@@ -1611,11 +1661,11 @@ static void gfx_run_dl(Gfx* cmd) {
                 break;
             case G_VTX:
 #ifdef F3DEX_GBI_2
-                gfx_sp_vertex(C0(12, 8), C0(1, 7) - C0(12, 8), seg_addr(cmd->words.w1));
+                GFX_SP_VERTEX(C0(12, 8), C0(1, 7) - C0(12, 8), seg_addr(cmd->words.w1));
 #elif defined(F3DEX_GBI) || defined(F3DLP_GBI)
-                gfx_sp_vertex(C0(10, 6), C0(16, 8) / 2, seg_addr(cmd->words.w1));
+                GFX_SP_VERTEX(C0(10, 6), C0(16, 8) / 2, seg_addr(cmd->words.w1));
 #else
-                gfx_sp_vertex((C0(0, 16)) / sizeof(Vtx), C0(16, 4), seg_addr(cmd->words.w1));
+                GFX_SP_VERTEX((C0(0, 16)) / sizeof(Vtx), C0(16, 4), seg_addr(cmd->words.w1));
 #endif
                 break;
             case G_DL:
@@ -1643,17 +1693,17 @@ static void gfx_run_dl(Gfx* cmd) {
 #endif
             case (uint8_t)G_TRI1:
 #ifdef F3DEX_GBI_2
-                gfx_sp_tri1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2);
+                GFX_SP_TRI1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2);
 #elif defined(F3DEX_GBI) || defined(F3DLP_GBI)
-                gfx_sp_tri1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2);
+                GFX_SP_TRI1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2);
 #else
-                gfx_sp_tri1(C1(16, 8) / 10, C1(8, 8) / 10, C1(0, 8) / 10);
+                GFX_SP_TRI1(C1(16, 8) / 10, C1(8, 8) / 10, C1(0, 8) / 10);
 #endif
                 break;
 #if defined(F3DEX_GBI) || defined(F3DLP_GBI)
             case (uint8_t)G_TRI2:
-                gfx_sp_tri1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2);
-                gfx_sp_tri1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2);
+                GFX_SP_TRI1(C0(16, 8) / 2, C0(8, 8) / 2, C0(0, 8) / 2);
+                GFX_SP_TRI1(C1(16, 8) / 2, C1(8, 8) / 2, C1(0, 8) / 2);
                 break;
 #endif
             case (uint8_t)G_SETOTHERMODE_L:

@@ -18,6 +18,18 @@
 #include "esp_display.h"
 #endif
 
+#ifdef ESP_FRAME_PROFILE
+extern "C" uint32_t esp_frame_gfx_us;
+extern "C" uint32_t esp_frame_rast_us;
+extern "C" uint32_t esp_frame_clear_us;
+extern "C" uint32_t esp_frame_fill_us;
+extern "C" uint32_t esp_frame_vtx_us;
+extern "C" uint32_t esp_frame_tri_us;
+extern "C" uint32_t esp_frame_cmds;
+extern "C" uint32_t esp_frame_flushes;
+extern "C" uint32_t esp_frame_opcode[256];
+#endif
+
 #include "sm64_log.h"
 
 #ifdef ESP_AUDIO
@@ -325,6 +337,39 @@ void platform_frame_done(void) {
         ESP_LOG("[sm64] engine %u us/frame (%u.%03u ms), wall %u us/frame\n",
                 (unsigned) engine_us, (unsigned) (engine_us / 1000),
                 (unsigned) (engine_us % 1000), (unsigned) (elapsed / SM64_FRAMES));
+#ifdef ESP_FRAME_PROFILE
+        // Measurement switch only (-DESP_FRAME_PROFILE). gfx_run() is the
+        // display-list walk plus the raster; the remainder of engine_us is the
+        // game logic that produced the list.
+        {
+            const uint32_t gfx_us = esp_frame_gfx_us / SM64_FRAMES;
+            const uint32_t rast_us = esp_frame_rast_us / SM64_FRAMES;
+            const uint32_t clr_us = esp_frame_clear_us / SM64_FRAMES;
+            const uint32_t fill_us = esp_frame_fill_us / SM64_FRAMES;
+            const uint32_t walk_us = gfx_us - rast_us - clr_us - fill_us;
+            const uint32_t vtx_us = esp_frame_vtx_us / SM64_FRAMES;
+            const uint32_t tri_us = esp_frame_tri_us / SM64_FRAMES;
+            const uint32_t decode_us = walk_us - vtx_us - tri_us;
+            const uint32_t logic_us = engine_us > gfx_us ? engine_us - gfx_us : 0;
+            ESP_LOG("[prof] gfx_run %u us: raster %u, clear %u, fill %u, "
+                    "walk %u (vertex %u, tri setup %u, decode %u); "
+                    "game logic %u us/frame\n",
+                    (unsigned) gfx_us, (unsigned) rast_us, (unsigned) clr_us,
+                    (unsigned) fill_us, (unsigned) walk_us, (unsigned) vtx_us,
+                    (unsigned) tri_us, (unsigned) decode_us,
+                    (unsigned) logic_us);
+            ESP_LOG("[prof] cmds %u, flushes %u, ops:",
+                    (unsigned) (esp_frame_cmds / SM64_FRAMES),
+                    (unsigned) (esp_frame_flushes / SM64_FRAMES));
+            for (int i = 0; i < 256; i++) {
+                if (esp_frame_opcode[i]) {
+                    ESP_LOG(" %02x=%u", i,
+                            (unsigned) (esp_frame_opcode[i] / SM64_FRAMES));
+                }
+            }
+            ESP_LOG("\n");
+        }
+#endif
 #ifdef ENABLE_SOFTRAST
         ESP_LOG("[soft] raster %u us/frame (%u.%03u ms), texcache %u KB\n",
                 (unsigned) (esp_soft_raster_us / SM64_FRAMES),

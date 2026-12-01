@@ -869,28 +869,51 @@ static inline void blend_into(const soft_pixel_t dst, Color4 *src) {
     src->b = mul8(src->b, a) + mul8(db, ia);
 }
 
-static inline __attribute__((always_inline)) void draw_pixel_blend(const int idx, UNUSED const uint16_t z, Color4 src) {
+// A fully opaque source does not need the destination read: blend_into()
+// computes mul8(src, a) + mul8(dst, 255 - a), so at a = 255 the second term is
+// mul8(dst, 0) = 0. The remaining mul8(src, 255) is kept, so the output is
+// bit-identical to the old path (mul8(x, 255) is (255x)/256, not x). In BOB
+// 96 % of passing fragments use a blend plotter; most of the terrain texels are
+// opaque, so this removes a PSRAM read from most fragments.
+//
+// Measurement switch: -DESP_SOFT_OPAQUE_FASTPATH. Off by default until the A/B
+// on the board says it is a win.
+#ifdef ESP_SOFT_OPAQUE_FASTPATH
+static inline __attribute__((always_inline)) void blend_or_store(const int idx, Color4 src) {
+    if (src.a != 0xFF) {
+        ESP_FB_BLEND(gfx_output[idx], src);
+    } else {
+        src.r = mul8(src.r, 0xFF);
+        src.g = mul8(src.g, 0xFF);
+        src.b = mul8(src.b, 0xFF);
+    }
+    ESP_FB_STORE(idx, src);
+}
+#else
+static inline __attribute__((always_inline)) void blend_or_store(const int idx, Color4 src) {
     ESP_FB_BLEND(gfx_output[idx], src);
     ESP_FB_STORE(idx, src);
 }
+#endif
+
+static inline __attribute__((always_inline)) void draw_pixel_blend(const int idx, UNUSED const uint16_t z, Color4 src) {
+    blend_or_store(idx, src);
+}
 
 static inline __attribute__((always_inline)) void draw_pixel_blend_zwrite(const int idx, const uint16_t z, Color4 src) {
-    ESP_FB_BLEND(gfx_output[idx], src);
-    ESP_FB_STORE(idx, src);
+    blend_or_store(idx, src);
     z_buffer[idx] = z;
 }
 
 static inline __attribute__((always_inline)) void draw_pixel_blend_edge(const int idx, UNUSED const uint16_t z, Color4 src) {
     if (src.a > 0x80) {
-        ESP_FB_BLEND(gfx_output[idx], src);
-        ESP_FB_STORE(idx, src);
+        blend_or_store(idx, src);
     }
 }
 
 static inline __attribute__((always_inline)) void draw_pixel_blend_edge_zwrite(const int idx, const uint16_t z, Color4 src) {
     if (src.a > 0x80) {
-        ESP_FB_BLEND(gfx_output[idx], src);
-        ESP_FB_STORE(idx, src);
+        blend_or_store(idx, src);
         z_buffer[idx] = z;
     }
 }

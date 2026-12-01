@@ -826,6 +826,9 @@ back to `audio_null` rather than hanging.
 - [ ] 10 minutes of play: no heap leak (pool free stable), no watchdog
 - [ ] File select (press START, leave it 2 minutes): no watchdog. Holding
       jump gives one jump, not a bounce (`08-testing-and-debug.md` §5.ah)
+- [ ] After a renderer change: BOB frame budget recorded with
+      `-DESP_FRAME_PROFILE` (raster / walk / clear / logic), not just raster
+      (`08-testing-and-debug.md` §5.ai)
 - [ ] Frame rate within 10 % of the recorded benchmark
 - [ ] Frame dump at a frame count past the title screen looked at, not just
       checksummed — text/HUD/pause menu have no automated test
@@ -970,3 +973,39 @@ shorter than the 20 ms input poll and the accumulator-only path is back. The
 frame's key word must be `accumulator | s_key_mask` (the live matrix); the
 accumulator is only for taps. D20. Holding a key should produce exactly one
 `buttonPressed` edge.
+
+
+---
+
+### 5.ai Frame budget profiling (`-DESP_FRAME_PROFILE`)
+
+`-DESP_FRAME_PROFILE` (off by default; the code is in `esp_pc_main.c`,
+`gfx_pc.c` and `main.cpp`) prints one line per 30-frame run:
+
+```
+[prof] gfx_run 201680 us: raster 170311, clear 5037, fill 322,
+       walk 26010; game logic 11952 us/frame
+[prof] walk ... (vertex 8284, tri setup 15005, decode 7815)
+[prof] cmds 3275, flushes 81, ops: 01=300 06=1042 ...
+```
+
+- `walk` is `gfx_run` minus the raster/clear/fill counters.
+- `tri setup` and `vertex` are timed inside `gfx_sp_tri1` / `gfx_sp_vertex`,
+  with any raster flushed from `gfx_push_triangle` subtracted, so the three
+  parts add up to `walk`.
+- `ops` is the per-frame display-list opcode histogram (`G_VTX=0x01`,
+  `G_TRI1=0x05`, `G_TRI2=0x06`, `G_MTX=0xda`, ...).
+
+The timer hooks add ~2.7 % to the frame (about 5 ms in BOB), so use the
+default build for absolute timing and this switch for attribution. It does not
+change the image; the 30-frame checksum stays `5b1965b5`.
+
+```
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_FRAME_PROFILE" \
+    pio run -e tdeck-soft -t upload --upload-port /dev/ttyACM0
+```
+
+Related measurement switches: `-DESP_SOFT_TEX_DUMMY` and
+`-DESP_SOFT_NO_PLOT` split the raster (`08-testing-and-debug.md` §5.ae), and
+`-DESP_SOFT_OPAQUE_FASTPATH` is the rejected alpha-255 read fast path from
+D21.

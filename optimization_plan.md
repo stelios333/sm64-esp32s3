@@ -407,3 +407,72 @@ bounce when the frame beat the 20 ms poll; the frame now ORs the live matrix
 with the accumulator. D19/D20, `bench/RESULTS.md` 2026-12-01,
 `08-testing-and-debug.md` 5.ah. The sample rate was not lowered: the synth was
 at <=10 voices and well below real time on that screen.
+
+---
+
+# Status — BOB frame budget measured, the walk is renderer work (2026-12-01)
+
+A full BOB frame at 320×240 is **213.4 ms**, and it is not just the rasteriser:
+
+| bucket | ms/frame | share |
+|---|---|---|
+| scanline raster | 170.0 | 79.8 % |
+| display-list walk | 26.5 | 12.4 % |
+| depth clear + sky fill | 5.5 | 2.6 % |
+| game logic | 12.0 | 5.6 % |
+| SPI push (async) | 15.9 | hidden |
+
+Checksum `5b1965b5`, the same image every earlier measurement used. The switch
+`-DESP_FRAME_PROFILE` produced the split; the walk was previously called
+"engine outside the raster" (43 ms), which lumped 26.5 ms of renderer
+front-end work with 12 ms of objects/physics. Timing `gfx_sp_vertex()` and
+`gfx_sp_tri1()` splits the walk into **15.0 ms per-triangle setup, 8.3 ms
+vertex transform/lighting and 7.8 ms command decode**. That is renderer work
+and it is now a target.
+
+The census says **96 % of passing fragments use a blend plotter**, but a
+bit-identical "skip the destination read at alpha 255" build measured 169.8 ms
+against 170.0 ms. The 47.3 ms plotter cost is the store/traffic, not the read.
+The switch stays behind `-DESP_SOFT_OPAQUE_FASTPATH` as the negative result.
+
+## Next, in order
+
+1. **Pick the target, because the lever changes with it.** At 320×240 the
+   raster is 80 % of the frame and the dual-core band split is the biggest
+   lever. At 160×2 (the play mode) the raster is 56 % and the display-list walk
+   is **31 %**: the same 1047 triangles over a quarter of the pixels, so the
+   front end is amortised over fewer fragments. If 160×2 is the target, do
+   (2) before (3).
+2. **Per-triangle setup + vertex (the front end).** Measured 15.0 + 8.3 ms at
+   320×240 (instrumented run; about 5 ms of the frame is timer overhead, mostly
+   in the per-triangle hook), and 19.0 + 10.0 ms in the 160×2 profile (also
+   inflated by audio/PSRAM contention). First split `gfx_push_triangle` (edge/w setup vs shader/texture
+   bind) and `gfx_sp_vertex` (matrix vs lighting), then attack the float
+   divides in setup and the per-light dot products. Helps both resolutions and
+   is lower risk than a full rasteriser rewrite.
+3. **Dual-core band split (item 9).** At 320×240 core 1 does 170 ms raster +
+   26.5 ms walk + 12 ms logic while core 0 does only the 16 ms push. A balanced
+   two-band split projects to roughly **128–135 ms/frame (7.5–8 fps)** without a
+   rasteriser rewrite; that is a projection, not a measurement. Split z and
+   clear by band too, and expect ~10 % PSRAM contention between the cores. At
+   160×2 core 0 already runs the audio synth and an 80 ms-wall scanout, so the
+   split has much less free core-0 time there.
+4. **Banded internal-RAM framebuffer + z (item 10).** The 47.3 ms plotter and
+   the z traffic are PSRAM latency/bandwidth; the read fast path proved the
+   problem is not the read alone. A 320×24 or 320×32 band (fb + z = 30–40 KB)
+   fits the ~71 KB internal free at boot. Render the band in internal SRAM and
+   stream it out linearly. This is the way to beat the store cost, and it
+   composes with the band split only if the two cores use smaller bands
+   (2 × 320×16 × 4 B ≈ 40 KB).
+5. **Texture coordinate DDA.** 34.4 of the texture path's 56.2 ms is
+   `u*fw`, `v*fh`, float→int and the wrap switch. A 16.16 integer DDA is a much
+   narrower change than the rejected full Q16.16 inner loop (D4) and targets
+   16 % of the 320×240 frame. Measure before touching the texel format: the load
+   is only 9.5 ms.
+6. **Resolution (D3).** BOB at 160×2 is measured at 87–90 ms silent and ~105 ms
+   with audio. The walk + game logic floor (~50 ms in the profile) does not
+   scale with resolution, so lower resolutions buy less than the pixel ratio
+   suggests. 240×180 BOB still needs its own measurement; the title-screen
+   numbers are not a substitute.
+7. **Clear.** 5.2 ms at 320×240 is a streaming write at the bus limit; DMA was
+   measured slower. Only a banded or tagged z-buffer changes this.

@@ -556,6 +556,38 @@ the key up and the one after that saw it down again.
 
 ---
 
+## D21 — Report the frame in four buckets; the display-list walk is renderer work
+
+**Decided (2026-12-01): frame-time reports use `-DESP_FRAME_PROFILE` to split
+engine time into raster / display-list walk / clear+fill / game logic, and the
+walk is treated as a renderer target rather than "engine overhead".**
+
+On BOB 320x240 the split is **170.0 / 26.5 / 5.5 / 12.0 ms**. The walk times
+`gfx_sp_vertex` (8.3 ms) and `gfx_sp_tri1` (15.0 ms) separately; the rest is
+command decode. The instrumented run is ~5 ms slower than the default build,
+mostly from the per-triangle timer, so treat the split as indicative; the
+walk total (26.5 ms) is the solid number. Per-triangle setup alone is ~7 % of
+the frame and is invisible in `esp_soft_raster_us`. At 160x2 (audio on) the same walk is **37.2 ms of a
+119.8 ms frame (31 %)**: the raster scales with pixels, the front end does not.
+That makes the front end the first target for the play mode, not the band
+split.
+
+- **Why:** the previous "engine outside the raster = 43 ms" lumped 26.5 ms of
+  renderer front-end work with 12 ms of game logic. That pointed optimisation
+  at objects/physics instead of the renderer.
+- **Cost:** the switch adds ~2 timer reads per vertex and per triangle
+  (+2.7 % frame time), so it is for attribution, not absolute timing. The
+  default build is unchanged and still checksums `5b1965b5`.
+- **Opaque blend read fast path rejected:** `-DESP_SOFT_OPAQUE_FASTPATH` is
+  bit-identical (checksum `5b1965b5`) but measures 169.8 ms against 170.0 ms
+  raster. The 47.3 ms plotter cost is the store/traffic, so the next attack is
+  banded internal-RAM rendering, not read elimination.
+
+**Would change if:** the band split or internal-RAM banding moves work off the
+raster, in which case the walk becomes a larger share and gets the next slot.
+
+---
+
 ## Open questions I could not answer offline
 
 1. **Does an ESP32-S3 SM64 port already exist?** A forum post claims an

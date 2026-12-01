@@ -99,6 +99,21 @@ static void audio_frame_kick(void);
 static void audio_frame_join(void);
 #endif
 
+#ifdef ESP_FRAME_PROFILE
+// Measurement switch only (-DESP_FRAME_PROFILE). engine_us covers the whole
+// frame: game logic, display-list building and gfx_run(). These counters split
+// gfx_run() (raster + clear + fill + display-list walk) away from the game
+// logic that produced the display list, so a frame-time report can say which
+// half a change moved.
+uint32_t esp_frame_gfx_us;
+uint32_t esp_frame_rast_us;
+uint32_t esp_frame_clear_us;
+uint32_t esp_frame_fill_us;
+extern uint32_t esp_soft_raster_us;
+extern uint32_t esp_soft_clear_us;
+extern uint32_t esp_soft_fill_us;
+#endif
+
 void exec_display_list(struct SPTask *spTask) {
     if (!sInited) {
         return;
@@ -111,7 +126,19 @@ void exec_display_list(struct SPTask *spTask) {
         audio_frame_kick();
     }
 #endif
+#ifdef ESP_FRAME_PROFILE
+    const int64_t p0 = esp_timer_get_time();
+    const uint32_t r0 = esp_soft_raster_us;
+    const uint32_t c0 = esp_soft_clear_us;
+    const uint32_t f0 = esp_soft_fill_us;
+#endif
     gfx_run((Gfx *) spTask->task.t.data_ptr);
+#ifdef ESP_FRAME_PROFILE
+    esp_frame_gfx_us += (uint32_t) (esp_timer_get_time() - p0);
+    esp_frame_rast_us += esp_soft_raster_us - r0;
+    esp_frame_clear_us += esp_soft_clear_us - c0;
+    esp_frame_fill_us += esp_soft_fill_us - f0;
+#endif
 #ifdef ESP_AUDIO
     if (sAudioAsync) {
         audio_frame_join();

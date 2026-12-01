@@ -493,6 +493,13 @@ so nothing is copied to RAM.
 
 ## 5. Timing
 
+**Measured frame budget (2026-12-01, BOB, 320x240):** scanline raster 170.0 ms,
+display-list walk 26.5 ms (15.0 triangle setup + 8.3 vertex + 7.8 command
+decode), depth clear + sky fill 5.5 ms, game logic 12.0 ms. The 15.9 ms SPI
+push is fully hidden behind the frame. The walk is measured with
+`-DESP_FRAME_PROFILE` (`08-testing-and-debug.md` §5.ai), not inferred; the
+default build checksums `5b1965b5`. See `bench/RESULTS.md`.
+
 `GfxWindowManagerAPI.get_time()` returns seconds as `double`. Implement as:
 
 ```c

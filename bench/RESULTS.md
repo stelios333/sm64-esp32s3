@@ -22,6 +22,129 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-01  Where BOB's 213 ms goes: frame budget, the display-list walk, and a rejected read fast path
+
+The renderer had only ever been reported as "raster plus everything else". A
+new measurement switch, `-DESP_FRAME_PROFILE`, splits the frame into the four
+buckets that can be changed independently. Board: `tdeck-soft`,
+`-DSM64_BOOT_LEVEL=LEVEL_BOB`, 320x240, 30 frames, no input, default build
+(measurement switches off).
+
+| bucket | ms/frame | share |
+|---|---|---|
+| scanline raster (`draw_triangles`) | **170.0** | **79.8 %** |
+| display-list walk (`gfx_run` minus raster/clear/fill) | **26.5** | **12.4 %** |
+| depth clear | 5.2 | 2.4 % |
+| sky fill | 0.3 | 0.1 % |
+| game logic (rest of `game_loop_one_iteration`) | 12.0 | 5.6 % |
+| **engine total** | **213.4** | |
+| SPI push (async, hidden behind the frame) | 15.9 | 0 of the frame |
+
+Checksum `5b1965b5`, tris 1047, frag 219 949, pass 198 326, 185 cycles/fragment.
+This reproduces the item-6/item-8 reference (213.4 / 170.3) exactly, so nothing
+below is board drift.
+
+### The raster, split (same build, from the 2026-11-30 measurements)
+
+| piece | ms | share of frame |
+|---|---|---|
+| interpolation + combiner + z-test (no texture, no plot) | 71.8 | 33.7 % |
+| texture path (coordinate math + wrap + texel load) | 56.2 | 26.4 % |
+| framebuffer read/blend/pack/store | 47.3 | 22.2 % |
+| texture x plotter interaction | -5.0 | -2.3 % |
+
+### The walk is not game logic: it is the renderer front end
+
+`-DESP_FRAME_PROFILE` also times `gfx_sp_vertex()` and `gfx_sp_tri1()`.
+Instrumented run: engine 219.0 ms (about 5 ms of timer overhead), walk 31.1 ms:
+
+| part | ms |
+|---|---|
+| `gfx_sp_tri1` (clip, cull, w/edge/attribute setup, shader+texture bind, VBO push) | **15.0** |
+| `gfx_sp_vertex` (4x4 transform + per-light dot product + fog) | **8.3** |
+| other command decode (3275 commands, 81 flushes) | 7.8 |
+
+So the "43 ms outside the raster" is not objects/physics (12 ms): 26.5 ms of it
+is display-list work. Per-triangle setup alone is 7 % of the frame and is
+outside `esp_soft_raster_us`. Game logic is only 5.6 %.
+
+Command mix per frame: 3275 commands, 81 draw flushes. The big ones are
+`G_TRI2` x1042 (2084 candidate triangles; only 1047 survive cull/clip and reach
+the raster), `G_VTX` x300, `G_MTX` x218, `G_DL` x226, and ~100 each of
+`G_SETTILE`, `G_SETTIMG`, `G_LOADBLOCK`, `G_SETCOMBINE` and `G_TEXTURE`.
+One matrix command per ~4.8 candidate triangles, and one draw flush per 13
+surviving triangles, is a lot of per-draw state traffic.
+
+### 96 % of fragments use a blend plotter, but removing the read saves nothing
+
+`-DESP_SOFT_CENSUS` draw-mode histogram for the same frame:
+
+| plotter | passes/frame | share |
+|---|---|---|
+| blend | 97 640 | 49.2 % |
+| blend + z-write | 78 589 | 39.6 % |
+| blend_edge + z-write | 7 004 | 3.5 % |
+| plain | 12 706 | 6.4 % |
+| zwrite | 2 385 | 1.2 % |
+| blend_edge | 0 | |
+
+Only 7.6 % of passing fragments are on a write-only path. A new switch,
+`-DESP_SOFT_OPAQUE_FASTPATH`, skips the destination read when `src.a == 255`
+while still applying `mul8(src, 255)`, so the output is bit-identical. Measured:
+raster 169.779 ms against 169.989 ms default (run-to-run spread < 0.3 ms),
+checksum `5b1965b5`. **Rejected.** The 47.3 ms plotter cost is the store and the
+PSRAM traffic around it, not the destination read. Do not pursue read
+elimination by itself.
+
+### Play mode (160x2, audio on) shifts the balance to the front end
+
+Same scene, `tdeck-soft-160x2` (`-DESP_AUDIO` is on in that env),
+`-DSM64_BOOT_LEVEL=LEVEL_BOB`, 30 frames, profile build:
+
+| bucket | ms/frame | share |
+|---|---|---|
+| scanline raster | 66.9 | 55.8 % |
+| display-list walk | **37.2** | **31.0 %** |
+| depth clear + sky fill | 2.0 | 1.7 % |
+| game logic | 13.8 | 11.5 % |
+| **engine total** | **119.8** | |
+| audio synth (core 0, overlapped) | 51.2 | hidden in the raster |
+| SPI push (core 0, async) | 80.5 wall | hidden (wait 17 us) |
+
+Checksum `16dc3537`, 1047 tris, 54 975 fragments, 291 cycles/fragment. The
+per-fragment cost is higher than at 320x240 because the triangle count is the
+same but there are a quarter of the pixels: the per-triangle setup is amortised
+over fewer fragments. The walk is 31 % of the play-mode frame, so optimising
+only the raster has less headroom here than at 320x240.
+
+The push's 80.5 ms is wall time, not wire time: `audio_synth` (priority 4)
+preempts `disp_push` (priority 2) on core 0, so the 15.5 ms SPI transfer
+stretches. It is still hidden (`wait 17 us`), but core 0 is not idle in the
+play mode, and the scanout has only ~40 ms of slack in a 120 ms frame.
+
+Caveat: this run has both the audio contention and the ~5 ms profiler overhead,
+so use the silent 87-90 ms / audio ~105 ms figures for absolute play-mode
+timing. The split is for attribution.
+
+### What this changes in the plan
+
+At 320x240 the renderer is 95 % of the frame (raster + walk + clear + fill =
+202.0 of 213.4 ms), and the raster is 80 %. The largest lever is still the
+dual-core band split: 170 ms of raster on one core against 16 ms of push on the
+other. The second is the 47 ms framebuffer store, which a banded internal-RAM
+target can attack but a read fast path cannot. The walk is now a first-class
+target too (15 ms triangle setup + 8 ms vertex), and resolution alone leaves a
+~38 ms floor from walk + game logic.
+
+Reproduce (attribution only; the timer hooks add ~2.7 %):
+
+```
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_FRAME_PROFILE" \
+    pio run -e tdeck-soft -t upload --upload-port /dev/ttyACM0
+```
+
+---
+
 ## 2026-12-01  File-select watchdog: the scanout task never blocked
 
 With the audio crash fixed, the next reboot was on the **file-select screen**
