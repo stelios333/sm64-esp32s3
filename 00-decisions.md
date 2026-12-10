@@ -718,6 +718,47 @@ number set is in `bench/RESULTS.md` 2026-12-01.
 
 ---
 
+## D25 — Dual-core band split on at every resolution; worker priority 3
+
+**Decided (2026-12-10): the rasteriser splits each flush by screen band
+between the calling core (1) and a worker task pinned to core 0 at
+priority 3, with a per-flush adaptive split row. On by default
+(`-DESP_SOFT_DUALCORE`, header default in `gfx_soft.h`).**
+
+Measured on the board (BOB, 30 frames from boot, default builds, this
+session's final code): **320x240 engine 205.80 -> 169.57 ms (-17.6 %),
+raster 167.81 -> 130.63 ms**; **160x2+audio engine 100.87 -> 100.81 ms**
+(neutral). Checksums identical to single-core at both resolutions
+(`5b1965b5`, `16dc3537`); free-run 160x2 stable with 0 dropped audio bytes.
+
+- **Bit-identical is a design constraint, not luck.** The split only skips
+  *shading* for out-of-band rows; the float edge/prop accumulation runs
+  row-by-row exactly as single-core. The first version clamped the band
+  into the triangle setup and extrapolated props in one shot — 504 pixels
+  off by 1-2 LSB below the split. Also, the in-place VBO viewport
+  transform happens once, on the calling core, before the worker is
+  released; both cores then only read the buffer.
+- **The split row is adaptive per flush** (row weights from tri bboxes,
+  accumulated during the transform pass). Most of the 81 flushes/frame
+  carry a handful of triangles; a fixed midpoint left join-wait at
+  60 ms/frame. Adaptive: 1.5-2 ms. A minimum-tri threshold was tried and
+  removed — 1-2 tri flushes include sky quads worth 55 ms/frame.
+- **Priority 3, not above the synth.** Prio 5 cut 160x2 raster wall to
+  53.5 ms but inflated walk+logic by 22 ms through PSRAM contention
+  (engine 114.2 vs 102.7 ms), so the worker stays below the synth (4) and
+  level with the feeder (3). At 160x2 core 0 is synth-saturated and the
+  split is neutral; at 320x240 (silent) it is worth 36 ms/frame.
+- **Known costs:** own-time sums are ~233 CPU-ms vs 169 single-core at
+  320x240 (shared PSRAM port contention); the frag/pass/texel stat
+  counters race between cores and under-report by a few percent in dual
+  mode (pixels unaffected). Worker stack 2K words, HWM ~1K words measured.
+
+**Would change if:** the play build moves to a resolution where core 0
+has slack (the split should start paying there too), or if stat counts
+become load-bearing again (make them per-core then).
+
+---
+
 ## Open questions I could not answer offline
 
 1. **Does an ESP32-S3 SM64 port already exist?** A forum post claims an

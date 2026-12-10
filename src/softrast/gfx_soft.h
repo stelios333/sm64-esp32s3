@@ -20,6 +20,26 @@ extern uint32_t esp_soft_fragments_passed;  // ...and after
 extern uint32_t esp_soft_texels;            // texture reads
 extern uint32_t esp_soft_clear_us;          // depth clear (PSRAM streaming write)
 extern uint32_t esp_soft_fill_us;           // solid rects, i.e. the sky fill
+// Dual-core band split, on by default; -DESP_SOFT_DUALCORE=0 is the
+// single-core A/B. Defined here so consumers see the same default.
+#ifndef ESP_SOFT_DUALCORE
+#define ESP_SOFT_DUALCORE 1
+#endif
+#if ESP_SOFT_DUALCORE
+// Dual-core band split (-DESP_SOFT_DUALCORE): own-core rasterize time per
+// core and the worker task's minimum free stack, in words.
+extern uint32_t esp_soft_dual_main_us;
+extern uint32_t esp_soft_dual_worker_us;
+extern uint32_t esp_soft_dual_stack_hwm;
+extern uint32_t esp_soft_dual_head_us;
+extern uint32_t esp_soft_dual_wake_us;
+extern uint32_t esp_soft_dual_wait_us;
+extern uint32_t esp_soft_dual_pick_us;
+extern uint32_t esp_soft_dual_single_us;
+extern uint32_t esp_soft_dual_imb_us;
+extern uint32_t esp_soft_flush_hist[9];
+extern uint32_t esp_soft_flush_hist_tris[9];
+#endif
 
 // Called once per frame by the window manager before the panel push, so the
 // display layer can get at the finished frame and state without depending on

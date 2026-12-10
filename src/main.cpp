@@ -406,6 +406,33 @@ void platform_frame_done(void) {
                 (unsigned) (esp_soft_raster_us / SM64_FRAMES / 1000),
                 (unsigned) ((esp_soft_raster_us / SM64_FRAMES) % 1000),
                 (unsigned) (esp_soft_texcache_bytes / 1024));
+#if ESP_SOFT_DUALCORE
+        ESP_LOG("[soft] dual main %u us, worker %u us (per frame), worker stack hwm %u words\n",
+                (unsigned) (esp_soft_dual_main_us / SM64_FRAMES),
+                (unsigned) (esp_soft_dual_worker_us / SM64_FRAMES),
+                (unsigned) esp_soft_dual_stack_hwm);
+#ifdef ESP_FRAME_PROFILE
+        ESP_LOG("[soft] dual head %u us, wake %u us, joinwait %u us (per frame)\n",
+                (unsigned) (esp_soft_dual_head_us / SM64_FRAMES),
+                (unsigned) (esp_soft_dual_wake_us / SM64_FRAMES),
+                (unsigned) (esp_soft_dual_wait_us / SM64_FRAMES));
+        ESP_LOG("[soft] dual pick %u us, single %u us, imbalance %u us (per frame)\n",
+                (unsigned) (esp_soft_dual_pick_us / SM64_FRAMES),
+                (unsigned) (esp_soft_dual_single_us / SM64_FRAMES),
+                (unsigned) (esp_soft_dual_imb_us / SM64_FRAMES));
+        ESP_LOG("[soft] flush hist (tris: flushes/tris per frame): "
+                "1:%u/%u 2-3:%u/%u 4-7:%u/%u 8-15:%u/%u 16-31:%u/%u 32-63:%u/%u 64-127:%u/%u 128-255:%u/%u 256:%u/%u\n",
+                (unsigned) (esp_soft_flush_hist[0] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[0] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[1] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[1] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[2] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[2] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[3] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[3] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[4] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[4] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[5] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[5] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[6] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[6] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[7] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[7] / SM64_FRAMES),
+                (unsigned) (esp_soft_flush_hist[8] / SM64_FRAMES), (unsigned) (esp_soft_flush_hist_tris[8] / SM64_FRAMES));
+#endif // ESP_FRAME_PROFILE
+#endif // ESP_SOFT_DUALCORE
         ESP_LOG("[soft] clear %u us, fill %u us, tris %u, frag %u, pass %u, texel %u\n",
                 (unsigned) (esp_soft_clear_us / SM64_FRAMES),
                 (unsigned) (esp_soft_fill_us / SM64_FRAMES),

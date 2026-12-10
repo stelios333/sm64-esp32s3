@@ -614,15 +614,30 @@ board (BOB 320x240, `-DESP_FRAME_PROFILE`, 30 frames):
 
 Full tables: `bench/RESULTS.md`, 2026-12-10.
 
+# Status — dual-core band split done (2026-12-10)
+
+Item 9 is in: per-flush adaptive band split between the calling core and a
+core-0 worker (priority 3), bit-identical checksums, 320x240 engine
+-17.6 %, 160x2 neutral. The two failed first versions (clamped setup ->
+504 pixels off by 1-2 LSB; fixed midpoint -> 60 ms join-wait) and every
+number are in `bench/RESULTS.md` 2026-12-10 and D25.
+
 ## Next, in order
 
-1. **Dual-core band split (item 9)** — still the only remaining lever
-   projected above ~5 %: ~125-145 ms at 320x240 (from ~196 ms free-run
-   equivalent), ~78-85 ms in the 160x2 audio play build. The clip fix and
-   jump-tables do not change that arithmetic.
-2. **Banded internal-SRAM fb+z** — only bundled with (1); the z-only
-   experiment (D24) makes a standalone win unlikely.
+1. ~~**Dual-core band split (item 9)**~~ — **done 2026-12-10**: per-flush
+   adaptive row split, worker on core 0 at priority 3. 320x240 engine
+   205.80 -> 169.57 ms (-17.6 %), checksums bit-identical; 160x2+audio
+   neutral (core 0 is synth-saturated; worker priority 5 above the synth
+   was measured and rejected, +11 ms engine through contention). The
+   projection of ~125-145 ms at 320x240 was optimistic: own-time sums
+   show ~63 ms/frame of duplicated setup + shared-PSRAM contention.
+   Details: `bench/RESULTS.md` 2026-12-10, D25.
+2. **Banded internal-SRAM fb+z** — the z-only experiment (D24) makes a
+   standalone win unlikely, and the band split now supplies the banding
+   infrastructure if it is ever wanted. The contention numbers above cut
+   both ways: internal bands would also remove fb/z traffic from the
+   shared port, which is the current limiter at 320x240. Unmeasured.
 3. **Profile game logic** (13.1 ms at 160x2, never split) before touching
    engine code.
-4. Wrap-mode sampler specialisation (1-3 %) only if the instantiation table
-   is being touched for (1) anyway.
+4. Wrap-mode sampler specialisation (1-3 %) — still only worth bundling
+   with other rasteriser work.

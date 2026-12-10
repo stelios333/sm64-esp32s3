@@ -22,6 +22,83 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-10  Dual-core band split: 320x240 engine -17.6 %, 160x2 neutral
+
+Plan item 9, implemented in `src/softrast/gfx_soft.c` behind
+`-DESP_SOFT_DUALCORE` (default 1, header default in `gfx_soft.h`;
+`=0` is the single-core A/B). Per `gfx_flush()` the calling core (1)
+transforms the VBO in place, picks the draw state, releases a worker
+task (core 0, priority 3, 2K-word stack) on the bottom band, rasterises
+the top band itself, and joins. Bands are per-core row ranges read in
+`R_RASTERIZE`; fb/z rows are disjoint, and everything read during a
+flush is written between flushes on the calling core.
+
+Two design points cost a failed first version each:
+
+- **Bit-identical shading.** Only the shading is skipped for out-of-band
+  rows; the float edge/prop advances run row-by-row exactly as
+  single-core. Clamping the band into triangle setup instead (one-shot
+  extrapolation of `p_a` from v0) scored 504 pixels off by 1-2 LSB in
+  the worker's band near the split, dump-diff measured. With the
+  accumulation preserved the checksum is `5b1965b5` (320x240) and
+  `16dc3537` (160x2), identical to single-core, run after run.
+- **Adaptive split row per flush.** 81 flushes/frame carry 1-256 tris
+  (histogram in the profile build). A midpoint split left join-wait at
+  60.5 ms/frame: Σ per-flush max(halves) >> max(Σhalves). The calling
+  core now accumulates per-row weights (tri bbox width per covered row)
+  during the transform pass and splits where cumulative weight halves:
+  join-wait 1.5-2 ms. A `<4 tris run single-core` threshold was tried
+  and removed — 1-2 tri flushes include sky quads; 55.5 ms/frame sat in
+  that fallthrough.
+
+Final A/B, default builds (no profile), BOB, 30 frames from boot:
+
+| config | engine | raster | checksum |
+|---|---|---|---|
+| 320x240 single | 205.80 ms | 167.81 ms | `5b1965b5` |
+| 320x240 dual | **169.57 ms (-17.6 %)** | **130.63 ms (-22.2 %)** | `5b1965b5` |
+| 160x2+audio single | 100.87 ms | 62.07 ms | `16dc3537` |
+| 160x2+audio dual | 100.81 ms (neutral) | 62.29 ms | `16dc3537` |
+
+Own-core times at 320x240: main 122.3 ms, worker 109.3 ms per frame —
+231 CPU-ms against 168 single-core, i.e. ~63 ms of duplicated setup
+(crossing tris) and shared-PSRAM-port contention; that, not the sync
+(head 1.7 ms, wake 1.3 ms, join-wait 2.0 ms in the profile build), is
+what caps the gain at -22 % instead of -50 %. Worker stack HWM ~1044
+words of 2048. The frag/pass/texel counters race between cores and
+under-report a few percent in dual mode (pass 189876 vs 198326 at
+320x240); pixels and checksums are unaffected.
+
+**160x2 is neutral because core 0 is synth-saturated.** Wake latency
+there measured ~207 us/flush at worker priority 3 (synth at 4 sits on
+core 0 most of the frame; 81 flushes make that the whole saving). The
+obvious fix — worker priority 5, above the synth — was built and
+rejected: raster wall fell to 53.5 ms and wake/join-wait collapsed to
+~1.4/1.3 ms, but walk+logic inflated by 22 ms through PSRAM contention
+and engine went 102.7 -> **114.2 ms**. Priority 3 stays; the split row
+adaptivity keeps 160x2 at exact parity rather than a loss. Audio:
+0 dropped bytes in both builds; free-run 160x2 dual ran 120+ frames
+with no watchdog reset. (The `[disp] full-frame readback N wrong`
+line appears in both builds at 160x2 — 480 single / 631 dual of 76800 —
+it is pre-existing scale-2 readback noise, not the split.)
+
+Costs found along the way: the row-weight array (4 KB) overflowed
+`dram0_0_seg` by 936 B in the 160x2+audio build; it lives in PSRAM now
+(calling core only). Diagnostic counters beyond main/worker/HWM are
+accumulated only under `-DESP_FRAME_PROFILE`.
+
+Reproduce:
+
+```
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB" \
+    pio run -e tdeck-soft -t upload --upload-port /dev/ttyACM0
+PLATFORMIO_BUILD_FLAGS="-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_SOFT_DUALCORE=0" \
+    pio run -e tdeck-soft -t upload --upload-port /dev/ttyACM0
+# likewise with -e tdeck-soft-160x2
+```
+
+---
+
 ## 2026-12-10  Clip fast-path fix: tri setup -2.7 ms; -fjump-tables kept; -Os rejected
 
 All runs `-DSM64_BOOT_LEVEL=LEVEL_BOB`, 30 frames from boot, hands off the

@@ -30,6 +30,27 @@
 #include <esp_timer.h>
 #include "sm64_log.h"   // ESP_LOG: polled UART, safe inside the frame loop
 
+// Dual-core band split: gfx_soft_draw_triangles() hands the bottom half of
+// the frame to a worker task pinned to core 0 and rasterises the top half
+// itself, joining per flush. The split is by screen row inside
+// R_RASTERIZE (see ESP_BAND_Y* below); everything the two cores read during
+// a flush (cur_shader, cur_tex, draw_fn, z_test, fog_color, texcache,
+// r_clip's x range) is written between flushes on the calling core and is
+// read-only while both halves run, and the halves write disjoint fb/z rows.
+// The one in-place mutation in the path, viewport_transform() on the VBO,
+// is done exactly once by the calling core before the worker is released.
+// Stat counters (ESP_STAT_*, texels) are plain increments and can lose
+// updates between the cores in this mode: the counts are approximate, the
+// pixels are not. -DESP_SOFT_DUALCORE=0 restores the single-core loop.
+#ifndef ESP_SOFT_DUALCORE
+#define ESP_SOFT_DUALCORE 1
+#endif
+#if ESP_SOFT_DUALCORE
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#endif
+
 #define SOFT_PSRAM_BSS __attribute__((section(".psram_bss")))
 
 static void *soft_alloc(size_t size) {
@@ -258,6 +279,25 @@ static bool do_clip;  // scissor toggle
 
 static struct ClipRect r_clip;
 static struct Viewport r_view;
+
+// Per-core y band for the dual-core split, indexed by core id. Each core
+// sets only its own entry before its rasterize loop, so the read in
+// R_RASTERIZE needs no locking. In the single-core build the bands are the
+// whole screen and every clamp below folds back to the original r_clip
+// expressions, so the codepath is bit-identical.
+#if ESP_SOFT_DUALCORE
+static int dual_band_y0[2] = { -0x3fffffff, -0x3fffffff };
+static int dual_band_y1[2] = { 0x3fffffff, 0x3fffffff };
+// Per-row work weights for the adaptive split. PSRAM: this array alone
+// (4 KB) overflowed dram0_0_seg in the 160x2+audio build. Only the calling
+// core touches it, serially, once per flush.
+static SOFT_PSRAM_BSS int dual_row_w[1024];
+#define ESP_BAND_Y0 (dual_band_y0[xPortGetCoreID() & 1])
+#define ESP_BAND_Y1 (dual_band_y1[xPortGetCoreID() & 1])
+#else
+#define ESP_BAND_Y0 (-0x3fffffff)
+#define ESP_BAND_Y1 (0x3fffffff)
+#endif
 
 static Color4 fog_color; // this is set by set_fog_color() calls from gfx_pc
 
@@ -962,26 +1002,32 @@ static uint8_t census_sample1 = 11;
     ESP_CENSUS_SEG_BEGIN(); \
     /* draw triangle segment from y_a to y_b */ \
     while (y < y_end) { \
-        /* do scissor clipping */ \
-        x = imax(r_clip.x0, x_a); \
-        x_end = imin(r_clip.x1, x_b); \
-        /* do X subpixel prestepping */ \
-        dx = 1.f - (x_a - x); \
-        for (i = 2; i < nprops; ++i) p[i] = p_a[i] + dx * dp[i].x; \
-        idx = scr_width * (scr_height - y - 1) + x; \
-        ESP_STAT_FRAG((x_end > x) ? (x_end - x) : 0); \
-        ESP_CENSUS_FRAG((x_end > x) ? (x_end - x) : 0); \
-        /* draw scanline from current x_a to current x_b */ \
-        while (x++ < x_end) { \
-            uz = u16clamp(p[2] * 65535.f + z_offset); \
-            if (!z_test || uz <= z_buffer[idx]) { \
-                ESP_STAT_PASS(); \
-                ESP_CENSUS_PASS(); \
-                w = recip_approx(p[3]); /* the combiner will multiply by w any props it needs to persp correct */ \
-                PLOT(idx, uz, COMBINE(w, p + 4)); \
+        /* Dual-core band split: shade only in-band rows, but always \
+         * advance the edge/prop state below, so the float accumulation \
+         * sequence (and therefore every in-band pixel) is identical to \
+         * the single-core rasteriser. */ \
+        if (y >= band_y0 && y < band_y1) { \
+            /* do scissor clipping */ \
+            x = imax(r_clip.x0, x_a); \
+            x_end = imin(r_clip.x1, x_b); \
+            /* do X subpixel prestepping */ \
+            dx = 1.f - (x_a - x); \
+            for (i = 2; i < nprops; ++i) p[i] = p_a[i] + dx * dp[i].x; \
+            idx = scr_width * (scr_height - y - 1) + x; \
+            ESP_STAT_FRAG((x_end > x) ? (x_end - x) : 0); \
+            ESP_CENSUS_FRAG((x_end > x) ? (x_end - x) : 0); \
+            /* draw scanline from current x_a to current x_b */ \
+            while (x++ < x_end) { \
+                uz = u16clamp(p[2] * 65535.f + z_offset); \
+                if (!z_test || uz <= z_buffer[idx]) { \
+                    ESP_STAT_PASS(); \
+                    ESP_CENSUS_PASS(); \
+                    w = recip_approx(p[3]); /* the combiner will multiply by w any props it needs to persp correct */ \
+                    PLOT(idx, uz, COMBINE(w, p + 4)); \
+                } \
+                for (i = 2; i < nprops; ++i) p[i] += dp[i].x; \
+                ++idx; \
             } \
-            for (i = 2; i < nprops; ++i) p[i] += dp[i].x; \
-            ++idx; \
         } \
         /* advance scanline start and end and prop starts */ \
         x_a += dxdy_a; \
@@ -1028,30 +1074,33 @@ static uint8_t census_sample1 = 11;
     dpz = fix24_from_float(dp[2].x); \
     /* draw triangle segment from y_a to y_b */ \
     while (y < y_end) { \
-        /* do scissor clipping */ \
-        x = imax(r_clip.x0, (int) x_a); \
-        x_end = imin(r_clip.x1, (int) x_b); \
-        /* do X subpixel prestepping */ \
-        dx = 1.f - (x_a - x); \
-        FIX_PROP_LIST(FIX_PRESTEP, nprops) \
-        pz = fix24_from_float(p_a[2] + dx * dp[2].x); \
-        p3f = p_a[3] + dx * dp[3].x; \
-        idx = scr_width * (scr_height - y - 1) + x; \
-        ESP_STAT_FRAG((x_end > x) ? (x_end - x) : 0); \
-        ESP_CENSUS_FRAG((x_end > x) ? (x_end - x) : 0); \
-        /* draw scanline from current x_a to current x_b */ \
-        while (x++ < x_end) { \
-            uz = u16clamp((int) (((int64_t) pz * 65535) >> 24) + (int) z_offset); \
-            if (!z_test || uz <= z_buffer[idx]) { \
-                ESP_STAT_PASS(); \
-                ESP_CENSUS_PASS(); \
-                w = recip_approx(p3f); /* un-perspective factor for the props */ \
-                PLOT(idx, uz, COMBINE((int32_t) (w * 65536.f), p_f + 4)); \
+        /* Band split: shade only in-band rows (see the float segment). */ \
+        if (y >= band_y0 && y < band_y1) { \
+            /* do scissor clipping */ \
+            x = imax(r_clip.x0, (int) x_a); \
+            x_end = imin(r_clip.x1, (int) x_b); \
+            /* do X subpixel prestepping */ \
+            dx = 1.f - (x_a - x); \
+            FIX_PROP_LIST(FIX_PRESTEP, nprops) \
+            pz = fix24_from_float(p_a[2] + dx * dp[2].x); \
+            p3f = p_a[3] + dx * dp[3].x; \
+            idx = scr_width * (scr_height - y - 1) + x; \
+            ESP_STAT_FRAG((x_end > x) ? (x_end - x) : 0); \
+            ESP_CENSUS_FRAG((x_end > x) ? (x_end - x) : 0); \
+            /* draw scanline from current x_a to current x_b */ \
+            while (x++ < x_end) { \
+                uz = u16clamp((int) (((int64_t) pz * 65535) >> 24) + (int) z_offset); \
+                if (!z_test || uz <= z_buffer[idx]) { \
+                    ESP_STAT_PASS(); \
+                    ESP_CENSUS_PASS(); \
+                    w = recip_approx(p3f); /* un-perspective factor for the props */ \
+                    PLOT(idx, uz, COMBINE((int32_t) (w * 65536.f), p_f + 4)); \
+                } \
+                FIX_PROP_LIST(FIX_STEP, nprops) \
+                pz += dpz; \
+                p3f += dp[3].x; \
+                ++idx; \
             } \
-            FIX_PROP_LIST(FIX_STEP, nprops) \
-            pz += dpz; \
-            p3f += dp[3].x; \
-            ++idx; \
         } \
         /* advance scanline start and end and prop starts */ \
         x_a += dxdy_a; \
@@ -1065,9 +1114,21 @@ static uint8_t census_sample1 = 11;
     const float *v0 = (float *)tri.v0; \
     const float *v1 = (float *)tri.v1; \
     const float *v2 = (float *)tri.v2; \
+    const int band_y0 = ESP_BAND_Y0; \
+    const int band_y1 = ESP_BAND_Y1; \
+    (void) band_y0; (void) band_y1; \
     const int y0i = imax(r_clip.y0, (int)v0[1]); \
     const int y1i = imax(y0i, (int)v1[1]); \
     const int y2i = imin(r_clip.y1, (int)v2[1]); \
+    /* Band split: y0i/y1i/y2i and every float accumulation below stay \
+     * exactly as the single-core rasteriser computes them (p_a advanced \
+     * row by row, prestepped from the same vertices). Only the shading \
+     * inside R_RASTERIZE_TRI_SEG is skipped for out-of-band rows, because \
+     * re-deriving p_a by one-shot extrapolation from v0 rounds \
+     * differently and scored 504 pixels off by 1-2 LSB below the split \
+     * (measured 2026-12-10 before this change). A triangle wholly \
+     * outside the band needs no setup at all. */ \
+    if (y2i <= band_y0 || y0i >= band_y1) return; \
     if ((y0i == y1i && y0i == y2i) || ((int)v0[0] == (int)v1[0] && (int)v0[0] == (int)v2[0])) \
         return; /* triangle has zero area */ \
     const Vector4 ab = (Vector4) {{ v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2], v1[3] - v0[3] }}; \
@@ -1322,16 +1383,53 @@ DEFINE_RAST_FUNC(13)
 DEFINE_RAST_FUNC(14)
 
 
+// The vertices come to us in clip space, but already divided by w, and the
+// transform to screen space is in place. It must happen exactly once per
+// vertex, on the calling core, before either half of a dual-core flush
+// touches the buffer (see ESP_SOFT_DUALCORE at the top of the file):
+// rasterize_transform_vertices() does the whole buffer, then both cores
+// only read it.
+static void rasterize_transform_vertices(float *buf_vbo, const size_t buf_vbo_len,
+                                         const size_t buf_vbo_num_tris,
+                                         int *row_w, const int row_w_h) {
+    const size_t num_verts = 3 * buf_vbo_num_tris;
+    const size_t stride = buf_vbo_len / num_verts;
+    if (row_w == NULL) {
+        for (size_t i = 0; i < num_verts; ++i)
+            viewport_transform((Vector4 *) (buf_vbo + i * stride));
+        return;
+    }
+    // Dual-core path: also accumulate a per-row work estimate (tri bbox
+    // width added to every covered row) so the caller can pick a split
+    // row that balances this flush's fragments between the cores. The
+    // estimates only have to be proportional to shading work, not exact.
+    for (size_t t = 0; t < buf_vbo_num_tris; ++t) {
+        Vector4 *vs[3];
+        for (int k = 0; k < 3; ++k) {
+            vs[k] = (Vector4 *) (buf_vbo + (3 * t + k) * stride);
+            viewport_transform(vs[k]);
+        }
+        int y0 = (int) vs[0]->y, y1 = y0, x0 = (int) vs[0]->x, x1 = x0;
+        for (int k = 1; k < 3; ++k) {
+            const int yy = (int) vs[k]->y, xx = (int) vs[k]->x;
+            if (yy < y0) y0 = yy;
+            if (yy > y1) y1 = yy;
+            if (xx < x0) x0 = xx;
+            if (xx > x1) x1 = xx;
+        }
+        if (y0 < 0) y0 = 0;
+        if (y1 >= row_w_h) y1 = row_w_h - 1;
+        const int w = x1 > x0 ? x1 - x0 : 0;
+        for (int r = y0; r <= y1; ++r)
+            row_w[r] += w;
+    }
+}
+
 static inline void pop_triangle(const float *buf, const int stride) {
     Vector4 *v0 = (Vector4 *)buf;
     Vector4 *v1 = (Vector4 *)(buf + stride);
     Vector4 *v2 = (Vector4 *)(buf + (stride << 1));
     Vector4 *vt;
-
-    // the vertices come to us in clip space, but already divided by w, still gotta transform
-    viewport_transform(v0);
-    viewport_transform(v1);
-    viewport_transform(v2);
 
     // sort in Y order
     if (v0->y > v1->y) { vt = v0; v0 = v1; v1 = vt; }
@@ -1340,6 +1438,14 @@ static inline void pop_triangle(const float *buf, const int stride) {
 
     const struct Tri out = (struct Tri) { (float *)v0, (float *)v1, (float *)v2 };
     cur_shader->rast(out);
+}
+
+static void rasterize_buffer(float *buf_vbo, const size_t buf_vbo_len,
+                             const size_t buf_vbo_num_tris) {
+    const size_t num_verts = 3 * buf_vbo_num_tris;
+    const size_t stride = buf_vbo_len / num_verts;
+    for (size_t i = 0; i < num_verts * stride; i += 3 * stride)
+        pop_triangle(buf_vbo + i, stride);
 }
 
 // The depth buffer is cleared every frame with a streaming write of
@@ -1644,13 +1750,180 @@ static inline void gfx_soft_pick_draw_func(void) {
     }
 }
 
+#if ESP_SOFT_DUALCORE
+// Own-core rasterize time per flush, accumulated separately so there is no
+// shared counter to race on. The pair (main, worker) per frame shows the
+// band balance; stack_hwm is the worker's minimum free stack in words.
+uint32_t esp_soft_dual_main_us;
+uint32_t esp_soft_dual_worker_us;
+uint32_t esp_soft_dual_stack_hwm;
+// Flush-path overhead split (diag, accumulated only under
+// ESP_FRAME_PROFILE — in the shipping build the extra esp_timer calls
+// would cost ~1 ms/frame): serial head before the worker is released,
+// worker wake latency after the give, and main's join wait.
+uint32_t esp_soft_dual_head_us;
+uint32_t esp_soft_dual_wake_us;
+uint32_t esp_soft_dual_wait_us;
+uint32_t esp_soft_dual_pick_us;
+uint32_t esp_soft_dual_single_us;
+uint32_t esp_soft_dual_imb_us;
+// Flush-size histogram (diag): bucket index by num_tris, and tris per bucket.
+uint32_t esp_soft_flush_hist[9];
+uint32_t esp_soft_flush_hist_tris[9];
+
+static SemaphoreHandle_t dual_job_ready;
+static SemaphoreHandle_t dual_job_done;
+static TaskHandle_t dual_worker_handle;
+static bool dual_enabled;
+
+// Priority 3 on core 0: below the audio synth (4), level with the audio
+// feeder (3), above the display push (2). At 160x2 this throttles the
+// worker behind the synth (wake latency ~200 us/flush) but is still the
+// best engine time there: prio 5 above the synth cut raster wall to
+// 53.5 ms yet inflated walk+logic by 22 ms through PSRAM contention
+// (engine 114.2 vs 102.7 ms; RESULTS 2026-12-10). 2K words (8 KB) is far
+// above the rasterisers' stack use (a few hundred bytes of setup arrays)
+// and small enough not to squeeze the synth task's 24 KB stack.
+#define ESP_SOFT_DUAL_PRIO 3
+#define ESP_SOFT_DUAL_STACK_WORDS 2048
+
+static struct {
+    float *buf_vbo;
+    size_t buf_vbo_len;
+    size_t buf_vbo_num_tris;
+    int y0, y1;
+    int64_t t_signal;
+    uint32_t worker_us;
+} dual_job;
+
+static void dual_worker_task(void *arg) {
+    (void) arg;
+    for (;;) {
+        xSemaphoreTake(dual_job_ready, portMAX_DELAY);
+#ifdef ESP_FRAME_PROFILE
+        esp_soft_dual_wake_us += (uint32_t) (esp_timer_get_time() - dual_job.t_signal);
+#endif
+        // The job fields were written before the give; the semaphore is the
+        // barrier that makes them (and the draw state set before it) visible.
+        const int core = xPortGetCoreID() & 1;
+        dual_band_y0[core] = dual_job.y0;
+        dual_band_y1[core] = dual_job.y1;
+        const int64_t t0 = esp_timer_get_time();
+        rasterize_buffer(dual_job.buf_vbo, dual_job.buf_vbo_len,
+                         dual_job.buf_vbo_num_tris);
+        dual_job.worker_us = (uint32_t) (esp_timer_get_time() - t0);
+        esp_soft_dual_worker_us += dual_job.worker_us;
+        xSemaphoreGive(dual_job_done);
+    }
+}
+
+static bool dual_worker_start(void) {
+    dual_job_ready = xSemaphoreCreateBinary();
+    dual_job_done = xSemaphoreCreateBinary();
+    if (dual_job_ready == NULL || dual_job_done == NULL)
+        return false;
+    return xTaskCreatePinnedToCore(dual_worker_task, "softrast", ESP_SOFT_DUAL_STACK_WORDS,
+                                   NULL, ESP_SOFT_DUAL_PRIO, &dual_worker_handle, 0) == pdPASS;
+}
+#endif // ESP_SOFT_DUALCORE
+
 static void gfx_soft_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {
     const int64_t t0 = esp_timer_get_time();
     gfx_soft_pick_draw_func();
-    const size_t num_verts = 3 * buf_vbo_num_tris;
-    const size_t stride = buf_vbo_len / num_verts;
-    for (size_t i = 0; i < num_verts * stride; i += 3 * stride)
-        pop_triangle(buf_vbo + i, stride);
+    if (buf_vbo_num_tris == 0)
+        return;
+#if ESP_SOFT_DUALCORE && defined(ESP_FRAME_PROFILE)
+    esp_soft_dual_pick_us += (uint32_t) (esp_timer_get_time() - t0);
+    {
+        static const uint16_t bounds[9] = { 1, 2, 4, 8, 16, 32, 64, 128, 256 };
+        int b = 0;
+        while (b < 8 && buf_vbo_num_tris >= bounds[b + 1]) ++b;
+        ++esp_soft_flush_hist[b];
+        esp_soft_flush_hist_tris[b] += (uint32_t) buf_vbo_num_tris;
+    }
+#endif
+#ifdef ESP_FRAME_PROFILE
+    const int64_t t_head0 = esp_timer_get_time();
+    (void) t_head0;
+#endif
+#if ESP_SOFT_DUALCORE
+    const int core = xPortGetCoreID() & 1;
+    // Row-weight scratch for the adaptive split is dual_row_w (file scope,
+    // PSRAM). Screens here are <= 240 rows; taller falls back to single-core.
+    // No minimum-tri threshold: a 1-2 tri flush can be a sky quad covering
+    // half the screen (55 ms/frame sat in the <4-tri fallthrough when this
+    // was >= 4, measured 2026-12-10). The adaptive split handles tiny
+    // flushes; the wake latency they risk is ~8 us.
+    const bool weighing = dual_enabled && core != 0 && scr_height >= 2 &&
+                          scr_height <= 1024 && buf_vbo_num_tris >= 1;
+    if (weighing)
+        memset(dual_row_w, 0, (size_t) scr_height * sizeof(int));
+    rasterize_transform_vertices(buf_vbo, buf_vbo_len, buf_vbo_num_tris,
+                                 weighing ? dual_row_w : NULL, scr_height);
+    if (weighing) {
+        // Pick the split row that halves this flush's estimated fragment
+        // work. A fixed midpoint left the bottom band ~20 % heavier and,
+        // worse, most flushes are small and one-sided: their wall time is
+        // max(halves), so Σmax over 81 joins ate most of the gain
+        // (joinwait 60 ms/frame measured 2026-12-10 before this).
+        int total = 0;
+        for (int r = 0; r < scr_height; ++r) total += dual_row_w[r];
+        int split = scr_height / 2, cum = 0;
+        for (int r = 0; r < scr_height; ++r) {
+            cum += dual_row_w[r];
+            if (cum * 2 >= total) { split = r + 1; break; }
+        }
+        if (split > 0 && split < scr_height) {
+            dual_band_y0[core] = 0;
+            dual_band_y1[core] = split;
+            dual_job.buf_vbo = buf_vbo;
+            dual_job.buf_vbo_len = buf_vbo_len;
+            dual_job.buf_vbo_num_tris = buf_vbo_num_tris;
+            dual_job.y0 = split;
+            dual_job.y1 = scr_height;
+#ifdef ESP_FRAME_PROFILE
+            dual_job.t_signal = esp_timer_get_time();
+            esp_soft_dual_head_us += (uint32_t) (dual_job.t_signal - t_head0);
+#endif
+            const int64_t tm = esp_timer_get_time();
+            xSemaphoreGive(dual_job_ready);
+            rasterize_buffer(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
+            const uint32_t main_us = (uint32_t) (esp_timer_get_time() - tm);
+            esp_soft_dual_main_us += main_us;
+#ifdef ESP_FRAME_PROFILE
+            const int64_t tw = esp_timer_get_time();
+#endif
+            xSemaphoreTake(dual_job_done, portMAX_DELAY);
+#ifdef ESP_FRAME_PROFILE
+            esp_soft_dual_wait_us += (uint32_t) (esp_timer_get_time() - tw);
+            esp_soft_dual_imb_us += main_us > dual_job.worker_us
+                ? main_us - dual_job.worker_us : dual_job.worker_us - main_us;
+#endif
+            const UBaseType_t hwm = uxTaskGetStackHighWaterMark(dual_worker_handle);
+            if (esp_soft_dual_stack_hwm == 0 || hwm < esp_soft_dual_stack_hwm)
+                esp_soft_dual_stack_hwm = hwm;
+            esp_soft_raster_us += (uint32_t) (esp_timer_get_time() - t0);
+            esp_soft_triangles += (uint32_t) buf_vbo_num_tris;
+            return;
+        }
+    }
+#else
+    rasterize_transform_vertices(buf_vbo, buf_vbo_len, buf_vbo_num_tris, NULL, scr_height);
+#endif
+#if ESP_SOFT_DUALCORE
+    // Single-core fallthrough (tiny flush, split at a screen edge, or the
+    // worker unavailable): the band must be reset to full screen, or the
+    // stale band from the previous dual flush would clip this batch.
+    dual_band_y0[xPortGetCoreID() & 1] = -0x3fffffff;
+    dual_band_y1[xPortGetCoreID() & 1] = 0x3fffffff;
+#ifdef ESP_FRAME_PROFILE
+    const int64_t ts = esp_timer_get_time();
+#endif
+#endif
+    rasterize_buffer(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
+#if ESP_SOFT_DUALCORE && defined(ESP_FRAME_PROFILE)
+    esp_soft_dual_single_us += (uint32_t) (esp_timer_get_time() - ts);
+#endif
     esp_soft_raster_us += (uint32_t) (esp_timer_get_time() - t0);
     esp_soft_triangles += (uint32_t) buf_vbo_num_tris;
 }
@@ -1827,6 +2100,11 @@ static void gfx_soft_init(void) {
     gfx_soft_prepare_tables();
 
     gfx_soft_set_resolution(gfx_current_dimensions.width, gfx_current_dimensions.height);
+
+#if ESP_SOFT_DUALCORE
+    dual_enabled = dual_worker_start();
+    ESP_LOG("[soft] dual-core band split %s\n", dual_enabled ? "on" : "FAILED to start, single-core");
+#endif
 }
 
 static void gfx_soft_start_frame(void) {
