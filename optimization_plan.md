@@ -589,3 +589,40 @@ The front end is therefore ~22 ms of a 104 ms frame, not ~30 ms, and the
 tri-setup work that the change removed was ~1.7 ms, not the 3.5 ms the old
 bucket suggested. Anything ranked from the old D21 numbers should be
 re-checked against the corrected split.
+
+---
+
+# Status — clip fast-path fixed; jump-tables kept; -Os rejected (2026-12-10)
+
+Re-evaluation of what was left found one dead-code bug in the front end:
+`gfx_clip_triangle()`'s fully-inside fast path required `clip_and != 0`, but
+`gfx_sp_tri1()` returns earlier in exactly that case, so every surviving
+triangle paid for the `v_buf` copy and plane loop. Fixed, and A/B'd on the
+board (BOB 320x240, `-DESP_FRAME_PROFILE`, 30 frames):
+
+- **Clip fast path (kept):** tri setup 10.911 -> 8.19 ms/frame, engine
+  210.52 -> 207.90 ms. Checksums unchanged at both resolutions
+  (`5b1965b5`, `16dc3537`).
+- **`-fjump-tables` (kept):** the uncommitted flag in `platformio.ini` is
+  worth ~2.3 ms/frame at 320x240 (engine 207.90 vs 210.13-210.20 with
+  `-fno-jump-tables`), raster and walk both faster. Committed with this.
+- **`-Os` for `gfx_soft.c` (rejected):** a `#pragma GCC optimize("Os")`
+  probe doubled raster time (328 ms) and changed the checksum — the pragma
+  discards `-ffast-math`/FP contraction. A fair global `-Os` A/B (fast-math
+  retained) was identical to `-Ofast` (raster 169.06 vs 169.04 ms), so
+  there is nothing in an optimisation-level change for the rasteriser.
+
+Full tables: `bench/RESULTS.md`, 2026-12-10.
+
+## Next, in order
+
+1. **Dual-core band split (item 9)** — still the only remaining lever
+   projected above ~5 %: ~125-145 ms at 320x240 (from ~196 ms free-run
+   equivalent), ~78-85 ms in the 160x2 audio play build. The clip fix and
+   jump-tables do not change that arithmetic.
+2. **Banded internal-SRAM fb+z** — only bundled with (1); the z-only
+   experiment (D24) makes a standalone win unlikely.
+3. **Profile game logic** (13.1 ms at 160x2, never split) before touching
+   engine code.
+4. Wrap-mode sampler specialisation (1-3 %) only if the instantiation table
+   is being touched for (1) anyway.

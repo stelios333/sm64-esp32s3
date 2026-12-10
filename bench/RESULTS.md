@@ -22,6 +22,66 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-10  Clip fast-path fix: tri setup -2.7 ms; -fjump-tables kept; -Os rejected
+
+All runs `-DSM64_BOOT_LEVEL=LEVEL_BOB`, 30 frames from boot, hands off the
+board (`/dev/ttyACM0`). The scene is deterministic: repeat runs of the same
+firmware reproduce engine time to <0.1 ms.
+
+### The clip fast path was dead
+
+`gfx_clip_triangle()` began with `if (!clip_or && clip_and) return false;`
+— but its only caller, `gfx_sp_tri1()`, has already returned when
+`clip_and != 0`, so the condition could never hold and *every* surviving
+triangle paid for the `v_buf[2][12]` copy plus the six-plane loop, even when
+fully inside the frustum. Fully-inside triangles now return `false` at once
+and the caller pushes the original, as the surrounding code always intended.
+
+`-DESP_FRAME_PROFILE` build, 320x240, before -> after (two runs each):
+
+| bucket | before | after |
+|---|---|---|
+| tri setup | 10.911 ms | **8.19 ms** |
+| walk | 24.519 ms | 22.11 ms |
+| raster | 169.224 ms | 169.04 ms |
+| engine | 210.522 ms | **207.90 ms (-1.2 %)** |
+
+Checksum `5b1965b5`, frag/pass/texel counts identical. Kept.
+
+### `-fjump-tables`: kept (+1.1 %)
+
+The flag was sitting uncommitted in `platformio.ini`. A/B on the fixed code
+(`-fno-jump-tables` appended vs the ini's `-fjump-tables`), profile build:
+
+| | engine | raster | walk |
+|---|---|---|---|
+| `-fjump-tables` | **207.90 ms** | 169.04 ms | 22.11 ms |
+| `-fno-jump-tables` | 210.13 / 210.20 ms | 170.33 / 170.37 ms | 23.02 / 23.07 ms |
+
+Checksum identical in both. The flag stays in `platformio.ini`.
+
+### `-Os` for the rasteriser: rejected two ways
+
+- `#pragma GCC optimize ("Os")` around `gfx_soft.c`: raster **328.0 ms**
+  (vs 169.0) and checksum changed (`5b19e76b`). The pragma resets the
+  command-line optimisation options — `-ffast-math` and FP contraction
+  (`madd.s`) go with it — so it is not a fair test of `-Os` *and* is a
+  footgun. Reverted.
+- Global `-Os` appended after the ini's `-Ofast` (level changes, fast-math
+  retained): engine 207.83 ms, raster 169.06 ms — identical to `-Ofast`
+  within 0.1 ms, checksum unchanged. There is nothing for a per-file `-Os`
+  to gain; `-Ofast` stays.
+
+### Ship-config sanity
+
+`tdeck-soft-160x2` (audio on), BOB, 30 frames, default build with both kept
+changes: **engine 101.24 ms, raster 61.96 ms, tris 1047, checksum
+`16dc3537`** — the play-config reference checksum, unchanged. (30-frame
+figures include texture-cache warm-up; the free-run 104.3 ms mean from
+2026-12-01 is the comparable play number before this fix.)
+
+---
+
 ## 2026-12-01  Internal-SRAM depth buffer at 160x2: clear 1.9 ms -> 0.06 ms, frame unchanged
 
 **Rejected (not kept).** At 160x120 the 16-bit depth buffer is 38,400 bytes, the
