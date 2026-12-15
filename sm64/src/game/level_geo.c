@@ -8,6 +8,10 @@
 #include "camera.h"
 #include "envfx_snow.h"
 #include "level_geo.h"
+#include "gfx_dimensions.h"
+#ifdef TARGET_ESP32
+#include "esp_soft_config.h"
+#endif
 
 /**
  * Geo function that generates a displaylist for environment effects such as
@@ -66,6 +70,30 @@ Gfx *geo_skybox_main(s32 callContext, struct GraphNode *node, UNUSED Mat4 *mtx) 
     if (callContext == GEO_CONTEXT_AREA_LOAD) {
         backgroundNode->unused = 0;
     } else if (callContext == GEO_CONTEXT_RENDER) {
+#ifdef TARGET_ESP32
+        if (!configDrawSky) {
+            // D10 / 04-platform-spec draw_sky=false: replace the 3x3 textured
+            // skybox grid with a solid background. The skybox is ~one full
+            // screen of clamp/clamp textured fragments per frame (BOB census
+            // 2026-11-30: 79 040 of 219 949), so this trades that raster cost
+            // for a single G_FILLRECT. This is the same list
+            // geo_process_background() builds for a null background function
+            // (rendering_graph_node.c); keep the two in step.
+            Gfx *gfxStart = alloc_display_list(sizeof(Gfx) * 8);
+            Gfx *gfx = gfxStart;
+
+            gDPPipeSync(gfx++);
+            gDPSetCycleType(gfx++, G_CYC_FILL);
+            gDPSetFillColor(gfx++, configSkyColorForBackground(backgroundNode->background));
+            gDPFillRectangle(gfx++, GFX_DIMENSIONS_RECT_FROM_LEFT_EDGE(0), BORDER_HEIGHT,
+                             GFX_DIMENSIONS_RECT_FROM_RIGHT_EDGE(0) - 1,
+                             SCREEN_HEIGHT - BORDER_HEIGHT - 1);
+            gDPPipeSync(gfx++);
+            gDPSetCycleType(gfx++, G_CYC_1CYCLE);
+            gSPEndDisplayList(gfx++);
+            return gfxStart;
+        }
+#endif
         struct GraphNodeCamera *camNode = (struct GraphNodeCamera *) gCurGraphNodeRoot->views[0];
         struct GraphNodePerspective *camFrustum =
             (struct GraphNodePerspective *) camNode->fnNode.node.parent;

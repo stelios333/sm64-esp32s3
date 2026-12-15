@@ -641,3 +641,118 @@ number are in `bench/RESULTS.md` 2026-12-10 and D25.
    engine code.
 4. Wrap-mode sampler specialisation (1-3 %) — still only worth bundling
    with other rasteriser work.
+
+---
+
+# Status — skybox off, fog/reverb off, draw distance 6000, rare frame yield
+
+Measured on the board 2026-12-14/15 and recorded in `bench/RESULTS.md` of
+those dates.
+
+- **Skybox off (`-DESP_NO_SKY`, `configDrawSky`).** D10 recommended
+  `draw_sky=false` on 2026-11-29 and it was never implemented; the skybox has
+  been drawing every frame since. `geo_skybox_main()` now returns the engine's
+  own solid-background fill list (the one `geo_process_background()` builds for
+  a null background function) when `configDrawSky` is false, coloured from the
+  level's `BACKGROUND_*` id. The census says the skybox is 79 040 of BOB's
+  219 949 fragments (36 %, one full screen of clamp/clamp textured quads), so
+  expect the raster to fall by roughly that share and the `fill` bucket to rise
+  by one full-screen fill. The image changes by design, so the checksum will
+  differ; this is not a bit-identical change. Envs: `tdeck-soft-nosky`,
+  `tdeck-soft-160x2-nosky`.
+- **Rare frame yield.** The per-frame `vTaskDelay(1)` in
+  `sm64_produce_one_frame()` cost 0–10 ms of wall time per frame (mean ~5 ms) on
+  the 100 Hz tick, and is most of the frame-time std-dev. IDLE1 is now fed once
+  per second (`SM64_FRAME_YIELD_US`), still 5x inside the 5 s task watchdog; the
+  watchdog stays armed, so a genuinely wedged frame still aborts. This moves
+  `wall`, not `engine`.
+- **Draw distance (`-DESP_DRAW_DIST`, `configDrawDistance`).** BOB asks for a
+  30000-unit far plane and has no per-display-list distance test, so every
+  triangle in the area is submitted every frame. `geo_process_perspective()`
+  now clamps the projection far plane to `configDrawDistance` and
+  `obj_is_in_view()` culls objects beyond it (0 = the old behaviour, so
+  ordinary builds are unchanged). The skybox is drawn in an ortho pass, so it
+  is unaffected. Clipping is a plane perpendicular to the view and these
+  builds have fog off, so the cut shows as pop-in on far scenery rather than
+  haze; the envs use 6000, chosen from the 4000/6000/8000/10000 curve.
+
+Emulator checks (correctness only, timings are meaningless there): both BOB
+builds boot clean; sky-on reproduces `5b1965b5`, sky-off gives `55277ab6`, 99 %
+non-black, the geometry rows of the ASCII map are identical and only the
+background rows change; free-run 780 frames with no watchdog reset.
+
+**Measured on the board 2026-12-14** (four profile builds, BOB, 30 frames):
+320x240 engine **172.96 -> 140.06 ms (-19.0 %)**, raster 132.03 -> 96.07
+(-27.2 %), fragments -71 535 (-32.7 %), fps 5.76 -> 7.11; 160x2+audio engine
+**102.98 -> 89.53 ms (-13.1 %)**, raster 63.57 -> 48.84, fps 9.66 -> 11.11,
+0 dropped audio bytes. The solid background costs +4.5 ms of `fill` at
+320x240 (one 150 KB PSRAM write) and +1.6 ms at 160x2. wall - engine is
+0.5-0.6 ms/frame, the timer yield, against ~5 ms for the old every-frame
+tick. Full table, checksums and method: `bench/RESULTS.md` 2026-12-14.
+
+**Fog and reverb off, same day.** The nosky envs now also set
+`-DESP_NO_FOG` (`configEnableFog = false`: no per-vertex fog factor, no
+`SHADER_OPT_FOG` combiners), and `tdeck-soft-160x2-nosky` sets
+`-DESP_AUDIO_NO_REVERB`. Measured: 320x240 engine **140.06 -> 129.99 ms
+(-7.2 %)**, raster 96.07 -> 86.56, fps 7.11 -> 7.66, fragment count unchanged
+(fog is arithmetic, not coverage); 160x2+audio engine **89.53 -> 80.56 ms
+(-10.0 %)**, raster 48.84 -> 40.97, synth 24.29 -> 18.65 (-23 %), fps
+11.11 -> 12.34. The 160x2 engine delta equals raster+walk, so reverb stayed
+hidden under the raster. Cumulative sky+fog(+reverb) off: **320x240 -24.8 %
+engine, +32.9 % fps; 160x2 -21.8 % engine, +27.7 % fps**. Caveat: with fog on,
+`gfx_sp_vertex()` stores the fog factor in `color.a`, so fog-off also restores
+the real vertex alpha; `pass`/`texel` move ~0.2 %. Full table:
+`bench/RESULTS.md` 2026-12-14 (later).
+
+**Draw distance 6000, 2026-12-15.** 320x240, sky+fog off, only the distance
+changed: no limit 129.99 ms -> **6000: 102.90 ms (-20.8 %)**, raster
+86.56 -> 63.89 (-26.2 %), fragments -33 171 (-22.5 %), triangles 1022 -> 631,
+fps 7.66 -> 9.66; 160x2+audio+sky+fog+reverb off: 80.56 -> **66.58 ms
+(-17.4 %)**, raster 40.97 -> 31.28, fps 12.34 -> 14.91, 0 dropped audio bytes.
+Curve at 320x240: 10000 -14.6 %, 8000 -17.7 %, 6000 -20.8 %, 4000 -25.2 %.
+Dumps at 6000 confirm only far scenery changes (floating island, waterfall/back
+ridge, far tree line); at 4000 the far side of the brown mountain goes too.
+Cumulative: **320x240 172.96 -> 102.90 ms (-40.5 %), fps 5.76 -> 9.66 (+67.7 %);
+160x2+audio 102.98 -> 66.58 ms (-35.3 %), fps 9.66 -> 14.91 (+54.4 %)**. Full
+table, checksums and reproduce commands: `bench/RESULTS.md` 2026-12-15.
+
+**Rejected: 16-bit RGBA5551 texcache, 2026-12-15 (later).** Built and measured
+on the same two profile builds: 320x240 engine **102.90 -> 106.17 ms
+(+3.2 %)**, raster 63.89 -> 67.48, fps 9.66 -> 9.37; 160x2+audio **66.58 ->
+67.76 ms (+1.8 %)**. The 5551->8888 unpack costs ~9.4 cycles/texel (39 ns),
+more than halving the cached PSRAM texel load saves; the image also changes
+101/76 800 px (0.13 %, IA shadow alpha becomes 1 bit). Reverted; the cache
+stays RGBA8888. Details: `bench/RESULTS.md` 2026-12-15 (later).
+
+**Audio synth split / esp-dsp check, 2026-12-15 (later still).** Temporary
+CCOUNT instrumentation of `mixer.c` on 160x2 BOB (22.05 kHz, reverb off):
+synth 15.81 ms/frame = envmixer 6.34 (40 %) + ADPCM 2.12 (13 %) + resample
+2.02 (13 %) + copies/clear/move 0.68 (4 %) + 4.65 outside mixer ops; aMix 0
+calls (reverb off). esp-dsp 1.8.0 is linked by the Arduino core but has no
+drop-in match for the dominant loops (no envelope mixer, no ADPCM, FIR/resampler
+formats and algorithms differ); only `dsps_memcpy_aes3`/`memset_aes3` apply,
+bounded by the 0.68 ms copy share. Real lever is bespoke S3 PIE code for the
+envelope mixer and resampler. Docs: `bench/RESULTS.md` 2026-12-15 (later still),
+`04-platform-spec.md` §3.6.
+
+**Raster follow-up, 2026-12-15 (later still).** Three code changes on top of
+the 6000/sky/fog baseline, all checksum-preserving at 320x240 (`4e7549fe`) and
+160x2 (`13a47a70`) and verified against a full frame dump (0/76800 pixels
+different):
+- `ESP_SOFT_STATS` now defaults to 0 (the in-loop counters cost ~4 ms of engine
+  at 320x240; pass `-DESP_SOFT_STATS=1` when counts are wanted).
+- `ESP_SOFT_OPAQUE_FASTPATH` is on by default and skips the destination read
+  for alpha >= 254 (the TEXA combiner emits 254 for opaque texels, so the old
+  `a != 0xFF` check missed almost all of them): 320x240 stats-off engine
+  98.809 -> 96.313 ms, raster 60.283 -> 57.852.
+- Texture coordinates reach the rasteriser in texel units (no per-fragment
+  `tex->fw/fh` multiply; texrect path updated) and each triangle snapshots the
+  `Texture` header into a local `TexState` so wrap/size/address reloads leave
+  the fragment loop: engine 96.313 -> 93.886 ms, raster 57.852 -> 56.336 ms.
+
+Final BOB profile with shipping defaults: **320x240 engine 93.886 ms, raster
+56.336 ms, wall 94.463 ms (10.586 fps)**; **160x2+audio engine 63.551 ms,
+raster 29.125 ms, wall 64.032 ms (15.616 fps, 0 dropped audio)**. Against the
+draw-distance section numbers (which still had stats on): 320x240 engine
+-8.8 %, raster -11.8 %, fps +9.6 %; 160x2 engine -4.5 %, fps +4.7 %. Full
+table: `bench/RESULTS.md` 2026-12-15 (Raster follow-up).

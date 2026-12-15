@@ -82,10 +82,11 @@ uint32_t esp_soft_texels;
 // of which are PSRAM streaming writes rather than shading.
 uint32_t esp_soft_clear_us;
 uint32_t esp_soft_fill_us;
-// Set to 0 to compile the counters out for a timing run: the increments are
-// cheap, but they are inside the per-fragment loop.
+// Set to 0 to compile the counters out. Default off: the increments sit inside
+// the per-fragment loop and cost ~6 ms/frame at 320x240 on the board
+// (bench/RESULTS.md). Pass -DESP_SOFT_STATS=1 for a report with fragment counts.
 #ifndef ESP_SOFT_STATS
-#define ESP_SOFT_STATS 1
+#define ESP_SOFT_STATS 0
 #endif
 
 #if ESP_SOFT_STATS
@@ -154,6 +155,7 @@ struct Tri {
 };
 
 struct Texture;
+struct TexState;
 
 // texture sampling function: takes integer u,v and wraps/clamps it, samples texture, returns color
 typedef Color4 (*sample_fn_t)(const struct Texture * const, const int, const int);
@@ -167,9 +169,9 @@ typedef void (*draw_fn_t)(const int idx, uint16_t uz, const Color4 src);
 // Q16.16 209.8 ms. -DESP_SOFT_FIXED builds the fixed path for a non-FPU target
 // or for re-measuring; it is not the shipping configuration.
 #ifdef ESP_SOFT_FIXED
-typedef Color4 (*combine_fn_t)(const int32_t w, const int32_t *props);
+typedef Color4 (*combine_fn_t)(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1);
 #else
-typedef Color4 (*combine_fn_t)(const float z, const float *props);
+typedef Color4 (*combine_fn_t)(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1);
 #endif
 // rasterizer: walks the triangle and interpolates a fixed amount of vertex properties
 typedef void (*rast_fn_t)(const struct Tri tri);
@@ -561,8 +563,9 @@ static inline Color4 tex_sample_linear(const struct Texture * const tex, const f
 }
 
 static inline Color4 tex_sample_nearest(const struct Texture * const tex, const float u, const float v) {
-    const int x = u * tex->fw;
-    const int y = v * tex->fh;
+    // gfx_pc now hands over texel coordinates directly.
+    const int x = u;
+    const int y = v;
     return tex->sample(tex, x, y);
 }
 
@@ -575,8 +578,9 @@ static inline Color4 tex_sample_nearest(const struct Texture * const tex, const 
 // the -DESP_SOFT_NO_INLINE_SAMPLER A/B reference.
 static inline __attribute__((always_inline))
 Color4 tex_sample_inline(const struct Texture * const tex, const float u, const float v) {
-    int x = u * tex->fw;
-    int y = v * tex->fh;
+    // u/v are in texel units (gfx_pc divides by 32 once per vertex).
+    int x = u;
+    int y = v;
 
     switch (tex->wrap_mode_x) {
         case WRAP_REPEAT: x &= tex->wrap_w; break;
@@ -589,6 +593,71 @@ Color4 tex_sample_inline(const struct Texture * const tex, const float u, const 
         default:          y = imirror0w(y, tex->wrap_h); break;
     }
     return tex_get(tex, x, y);
+}
+
+// Per-triangle snapshot of the texture sampler state. The Texture headers live
+// in .psram_bss and, with -fno-strict-aliasing, the compiler cannot prove that
+// stores to the framebuffer/z buffer do not alias them, so it reloaded the
+// wrap/size/address fields every fragment. Copying the six fields once per
+// triangle into a local (non-escaped) struct lets the specialised rasterisers
+// keep them in registers across the fragment loop.
+struct TexState {
+    const uint32_t *data;
+    int w;
+    int wrap_w, wrap_h;
+    uint8_t wrap_mode_x, wrap_mode_y;
+};
+
+static inline struct TexState tex_state_make(const struct Texture * const tex) {
+    struct TexState ts;
+    if (tex) {
+        ts.data = (const uint32_t *) (texcache + tex->addr);
+        ts.w = tex->w;
+        ts.wrap_w = tex->wrap_w;
+        ts.wrap_h = tex->wrap_h;
+        ts.wrap_mode_x = tex->wrap_mode_x;
+        ts.wrap_mode_y = tex->wrap_mode_y;
+    } else {
+        ts.data = NULL;
+        ts.w = ts.wrap_w = ts.wrap_h = 0;
+        ts.wrap_mode_x = ts.wrap_mode_y = WRAP_REPEAT;
+    }
+    return ts;
+}
+
+static inline __attribute__((always_inline))
+Color4 tex_get_state(const struct TexState * const ts, const int x, const int y) {
+#if ESP_SOFT_STATS
+    ++esp_soft_texels;
+#endif
+#ifdef ESP_SOFT_TEX_DUMMY
+#if ESP_SOFT_TEX_DUMMY == 2
+    (void) ts;
+    return (Color4) {{ .r = (uint8_t) x, .g = (uint8_t) y, .b = 0x80, .a = 0xFF }};
+#else
+    (void) ts; (void) x; (void) y;
+    return (Color4) {{ .r = 128, .g = 128, .b = 128, .a = 0xFF }};
+#endif
+#else
+    return (Color4) { .c = ts->data[y * ts->w + x] };
+#endif
+}
+
+static inline __attribute__((always_inline))
+Color4 tex_sample_state(const struct TexState * const ts, const float u, const float v) {
+    int x = u;
+    int y = v;
+    switch (ts->wrap_mode_x) {
+        case WRAP_REPEAT: x &= ts->wrap_w; break;
+        case WRAP_CLAMP:  x = iclamp0w(x, ts->wrap_w); break;
+        default:          x = imirror0w(x, ts->wrap_w); break;
+    }
+    switch (ts->wrap_mode_y) {
+        case WRAP_REPEAT: y &= ts->wrap_h; break;
+        case WRAP_CLAMP:  y = iclamp0w(y, ts->wrap_h); break;
+        default:          y = imirror0w(y, ts->wrap_h); break;
+    }
+    return tex_get_state(ts, x, y);
 }
 
 #ifdef ESP_SOFT_NO_INLINE_SAMPLER
@@ -603,8 +672,8 @@ static inline __attribute__((always_inline))
 Color4 tex_sample_fixed(const struct Texture * const tex, const int32_t u, const int32_t v) {
 #ifdef ESP_SOFT_TEX_DUMMY
 #if ESP_SOFT_TEX_DUMMY == 2
-    int x = fix16_to_int(u, tex->w);
-    int y = fix16_to_int(v, tex->h);
+    int x = fix16_to_int(u, 1);
+    int y = fix16_to_int(v, 1);
     (void) x; (void) y;
     return (Color4) {{ .r = (uint8_t) x, .g = (uint8_t) y, .b = 0x80, .a = 0xFF }};
 #else
@@ -612,8 +681,8 @@ Color4 tex_sample_fixed(const struct Texture * const tex, const int32_t u, const
     return (Color4) {{ .r = 128, .g = 128, .b = 128, .a = 0xFF }};
 #endif
 #else
-    int x = fix16_to_int(u, tex->w);
-    int y = fix16_to_int(v, tex->h);
+    int x = fix16_to_int(u, 1);
+    int y = fix16_to_int(v, 1);
 
     switch (tex->wrap_mode_x) {
         case WRAP_REPEAT: x &= tex->wrap_w; break;
@@ -629,6 +698,35 @@ Color4 tex_sample_fixed(const struct Texture * const tex, const int32_t u, const
 #endif
 }
 
+static inline __attribute__((always_inline))
+Color4 tex_sample_fixed_state(const struct TexState * const ts, const int32_t u, const int32_t v) {
+#ifdef ESP_SOFT_TEX_DUMMY
+#if ESP_SOFT_TEX_DUMMY == 2
+    int x = fix16_to_int(u, 1);
+    int y = fix16_to_int(v, 1);
+    (void) ts;
+    return (Color4) {{ .r = (uint8_t) x, .g = (uint8_t) y, .b = 0x80, .a = 0xFF }};
+#else
+    (void) ts; (void) u; (void) v;
+    return (Color4) {{ .r = 128, .g = 128, .b = 128, .a = 0xFF }};
+#endif
+#else
+    int x = fix16_to_int(u, 1);
+    int y = fix16_to_int(v, 1);
+    switch (ts->wrap_mode_x) {
+        case WRAP_REPEAT: x &= ts->wrap_w; break;
+        case WRAP_CLAMP:  x = iclamp0w(x, ts->wrap_w); break;
+        default:          x = imirror0w(x, ts->wrap_w); break;
+    }
+    switch (ts->wrap_mode_y) {
+        case WRAP_REPEAT: y &= ts->wrap_h; break;
+        case WRAP_CLAMP:  y = iclamp0w(y, ts->wrap_h); break;
+        default:          y = imirror0w(y, ts->wrap_h); break;
+    }
+    return tex_get_state(ts, x, y);
+#endif
+}
+
 /* color combiners */
 
 #define tex_sample tex_sample_nearest
@@ -640,98 +738,98 @@ Color4 tex_sample_fixed(const struct Texture * const tex, const int32_t u, const
 // decal combiners use the *texel's* alpha), and a 565 pixel has no room for it.
 // Packing happens at the framebuffer store instead, which is where RGB565
 // pays - see the plotters below.
-static inline __attribute__((always_inline)) Color4 combine_rgb(const float z, const float *props) {
+static inline __attribute__((always_inline)) Color4 combine_rgb(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
     return (Color4) {{ .r = props[0] * z, .g = props[1] * z, .b = props[2] * z, .a = 0xFF }};
 }
 
-static inline __attribute__((always_inline)) Color4 combine_rgba(const float z, const float *props) {
+static inline __attribute__((always_inline)) Color4 combine_rgba(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
     return (Color4) {{ .r = props[0] * z, .g = props[1] * z, .b = props[2] * z, .a = props[3] * z }};
 }
 
-static inline __attribute__((always_inline)) Color4 combine_fog_rgb(const float z, const float *props) {
+static inline __attribute__((always_inline)) Color4 combine_fog_rgb(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
     const uint8_t fog = props[0] * z;
     const Color4 c = (Color4) {{ .r = props[1] * z, .g = props[2] * z, .b = props[3] * z, .a = 0xFF }};
     return rgba_blend(fog_color, c, fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_fog_rgba(const float z, const float *props) {
+static inline __attribute__((always_inline)) Color4 combine_fog_rgba(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
     const uint8_t fog = props[0] * z;
     const Color4 c = (Color4) {{ .r = props[1] * z, .g = props[2] * z, .b = props[3] * z, .a = props[4] * z }};
     return rgba_blend(fog_color, c, fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_rgba_rgba(const float z, const float *props) {
+static inline __attribute__((always_inline)) Color4 combine_rgba_rgba(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
     const Color4 ca = (Color4) {{ .r = props[0] * z, .g = props[1] * z, .b = props[2] * z, .a = props[3] * z }};
     const Color4 cb = (Color4) {{ .r = props[4] * z, .g = props[5] * z, .b = props[6] * z, .a = props[7] * z }};
     return rgba_modulate(ca, cb);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex(const float z, const float *props) {
-    return tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    return tex_sample_state(ts0, props[0] * z, props[1] * z);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_fog(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_fog(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const uint8_t fog = props[2] * z;
     return rgba_blend(fog_color, tc, fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgb(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const Color4 cc = (Color4) {{ .r = props[2] * z, .g = props[3] * z, .b = props[4] * z, .a = 0xFF }};
     return rgba_modulate(tc, cc);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgb(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgb(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const uint8_t fog = props[2] * z;
     const Color4 cc = (Color4) {{ .r = props[3] * z, .g = props[4] * z, .b = props[5] * z, .a = 0xFF }};
     return rgba_blend(fog_color, rgba_modulate(tc, cc), fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgb_decal(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb_decal(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const Color4 cc = (Color4) {{ .r = props[2] * z, .g = props[3] * z, .b = props[4] * z, .a = 0xFF }};
     return rgba_blend(tc, cc, tc.a);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgba(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const Color4 cc = (Color4) {{ .r = props[2] * z, .g = props[3] * z, .b = props[4] * z, .a = props[5] * z }};
     return rgba_modulate(tc, cc);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgba_texa(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba_texa(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const Color4 cc = (Color4) {{ .r = props[2] * z, .g = props[3] * z, .b = props[4] * z, .a = 0xFF }};
     return rgba_modulate(tc, cc);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgba(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgba(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const uint8_t fog = props[2] * z;
     const Color4 cc = (Color4) {{ .r = props[3] * z, .g = props[4] * z, .b = props[5] * z, .a = props[6] * z }};
     return rgba_blend(fog_color, rgba_modulate(tc, cc), fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgba_decal(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba_decal(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const Color4 cc = (Color4) {{ .r = props[2] * z, .g = props[3] * z, .b = props[4] * z, .a = props[5] * z }};
     return rgba_blend(tc, cc, tc.a);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgb_rgb(const float z, const float *props) {
-    const Color4 tc = tex_sample_inline(cur_tex[0], props[0] * z, props[1] * z);
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb_rgb(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_state(ts0, props[0] * z, props[1] * z);
     const Color4 cc1 = (Color4) {{ .r = props[2] * z, .g = props[3] * z, .b = props[4] * z, 0xFF }};
     const Color4 cc2 = (Color4) {{ .r = props[5] * z, .g = props[6] * z, .b = props[7] * z, 0xFF }};
     return rgba_lerp(cc2, cc1, tc.r);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_tex_rgba(const float z, const float *props) {
+static inline __attribute__((always_inline)) Color4 combine_tex_tex_rgba(const float z, const float *props, const struct TexState *ts0, const struct TexState *ts1) {
     const float u = props[0] * z;
     const float v = props[1] * z;
-    const Color4 tc1 = tex_sample_inline(cur_tex[0], u, v);
-    const Color4 tc2 = tex_sample_inline(cur_tex[1], u, v);
+    const Color4 tc1 = tex_sample_state(ts0, u, v);
+    const Color4 tc2 = tex_sample_state(ts1, u, v);
     const uint8_t r = props[2] * z;
     return rgba_lerp(tc1, tc2, r);
 }
@@ -743,31 +841,31 @@ static inline __attribute__((always_inline)) Color4 combine_tex_tex_rgba(const f
 // 0..255 in the integer part (gfx_pc leaves them in that range), so a colour
 // takes two scalings (fix16_col) while a texture coordinate takes one
 // (fix16_mul) before the sampler scales it by the texture size.
-static inline __attribute__((always_inline)) Color4 combine_rgb(const int32_t w, const int32_t *props) {
+static inline __attribute__((always_inline)) Color4 combine_rgb(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
     return (Color4) {{ .r = fix16_col(props[0], w), .g = fix16_col(props[1], w),
                        .b = fix16_col(props[2], w), .a = 0xFF }};
 }
 
-static inline __attribute__((always_inline)) Color4 combine_rgba(const int32_t w, const int32_t *props) {
+static inline __attribute__((always_inline)) Color4 combine_rgba(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
     return (Color4) {{ .r = fix16_col(props[0], w), .g = fix16_col(props[1], w),
                        .b = fix16_col(props[2], w), .a = fix16_col(props[3], w) }};
 }
 
-static inline __attribute__((always_inline)) Color4 combine_fog_rgb(const int32_t w, const int32_t *props) {
+static inline __attribute__((always_inline)) Color4 combine_fog_rgb(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
     const uint8_t fog = fix16_col(props[0], w);
     const Color4 c = (Color4) {{ .r = fix16_col(props[1], w), .g = fix16_col(props[2], w),
                                  .b = fix16_col(props[3], w), .a = 0xFF }};
     return rgba_blend(fog_color, c, fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_fog_rgba(const int32_t w, const int32_t *props) {
+static inline __attribute__((always_inline)) Color4 combine_fog_rgba(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
     const uint8_t fog = fix16_col(props[0], w);
     const Color4 c = (Color4) {{ .r = fix16_col(props[1], w), .g = fix16_col(props[2], w),
                                  .b = fix16_col(props[3], w), .a = fix16_col(props[4], w) }};
     return rgba_blend(fog_color, c, fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_rgba_rgba(const int32_t w, const int32_t *props) {
+static inline __attribute__((always_inline)) Color4 combine_rgba_rgba(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
     const Color4 ca = (Color4) {{ .r = fix16_col(props[0], w), .g = fix16_col(props[1], w),
                                   .b = fix16_col(props[2], w), .a = fix16_col(props[3], w) }};
     const Color4 cb = (Color4) {{ .r = fix16_col(props[4], w), .g = fix16_col(props[5], w),
@@ -775,69 +873,69 @@ static inline __attribute__((always_inline)) Color4 combine_rgba_rgba(const int3
     return rgba_modulate(ca, cb);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex(const int32_t w, const int32_t *props) {
-    return tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    return tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_fog(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_fog(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const uint8_t fog = fix16_col(props[2], w);
     return rgba_blend(fog_color, tc, fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgb(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
                                   .b = fix16_col(props[4], w), .a = 0xFF }};
     return rgba_modulate(tc, cc);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgb(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgb(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const uint8_t fog = fix16_col(props[2], w);
     const Color4 cc = (Color4) {{ .r = fix16_col(props[3], w), .g = fix16_col(props[4], w),
                                   .b = fix16_col(props[5], w), .a = 0xFF }};
     return rgba_blend(fog_color, rgba_modulate(tc, cc), fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgb_decal(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb_decal(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
                                   .b = fix16_col(props[4], w), .a = 0xFF }};
     return rgba_blend(tc, cc, tc.a);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgba(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
                                   .b = fix16_col(props[4], w), .a = fix16_col(props[5], w) }};
     return rgba_modulate(tc, cc);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgba_texa(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba_texa(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
                                   .b = fix16_col(props[4], w), .a = 0xFF }};
     return rgba_modulate(tc, cc);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgba(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_fog_rgba(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const uint8_t fog = fix16_col(props[2], w);
     const Color4 cc = (Color4) {{ .r = fix16_col(props[3], w), .g = fix16_col(props[4], w),
                                   .b = fix16_col(props[5], w), .a = fix16_col(props[6], w) }};
     return rgba_blend(fog_color, rgba_modulate(tc, cc), fog);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgba_decal(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_rgba_decal(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const Color4 cc = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
                                   .b = fix16_col(props[4], w), .a = fix16_col(props[5], w) }};
     return rgba_blend(tc, cc, tc.a);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_rgb_rgb(const int32_t w, const int32_t *props) {
-    const Color4 tc = tex_sample_fixed(cur_tex[0], fix16_mul(props[0], w), fix16_mul(props[1], w));
+static inline __attribute__((always_inline)) Color4 combine_tex_rgb_rgb(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
+    const Color4 tc = tex_sample_fixed_state(ts0, fix16_mul(props[0], w), fix16_mul(props[1], w));
     const Color4 cc1 = (Color4) {{ .r = fix16_col(props[2], w), .g = fix16_col(props[3], w),
                                    .b = fix16_col(props[4], w), .a = 0xFF }};
     const Color4 cc2 = (Color4) {{ .r = fix16_col(props[5], w), .g = fix16_col(props[6], w),
@@ -845,11 +943,11 @@ static inline __attribute__((always_inline)) Color4 combine_tex_rgb_rgb(const in
     return rgba_lerp(cc2, cc1, tc.r);
 }
 
-static inline __attribute__((always_inline)) Color4 combine_tex_tex_rgba(const int32_t w, const int32_t *props) {
+static inline __attribute__((always_inline)) Color4 combine_tex_tex_rgba(const int32_t w, const int32_t *props, const struct TexState *ts0, const struct TexState *ts1) {
     const int32_t u = fix16_mul(props[0], w);
     const int32_t v = fix16_mul(props[1], w);
-    const Color4 tc1 = tex_sample_fixed(cur_tex[0], u, v);
-    const Color4 tc2 = tex_sample_fixed(cur_tex[1], u, v);
+    const Color4 tc1 = tex_sample_fixed_state(ts0, u, v);
+    const Color4 tc2 = tex_sample_fixed_state(ts1, u, v);
     const uint8_t r = fix16_col(props[2], w);
     return rgba_lerp(tc1, tc2, r);
 }
@@ -916,16 +1014,26 @@ static inline void blend_into(const soft_pixel_t dst, Color4 *src) {
 // 96 % of passing fragments use a blend plotter; most of the terrain texels are
 // opaque, so this removes a PSRAM read from most fragments.
 //
-// Measurement switch: -DESP_SOFT_OPAQUE_FASTPATH. Off by default until the A/B
-// on the board says it is a win.
-#ifdef ESP_SOFT_OPAQUE_FASTPATH
+// On by default: measured 60.283 -> 57.852 ms raster at 320x240 (BOB, stats
+// off, bench/RESULTS.md). -DESP_SOFT_OPAQUE_FASTPATH=0 restores the always-blend
+// path for an A/B.
+#ifndef ESP_SOFT_OPAQUE_FASTPATH
+#define ESP_SOFT_OPAQUE_FASTPATH 1
+#endif
+#if ESP_SOFT_OPAQUE_FASTPATH
 static inline __attribute__((always_inline)) void blend_or_store(const int idx, Color4 src) {
-    if (src.a != 0xFF) {
+    // mul8(dst, 255 - a) is 0 for a = 254 as well as a = 255 (dst <= 255, so
+    // dst * 1 >> 8 == 0). Both alphas can therefore skip the destination read
+    // and the destination blend terms bit-identically; mul8(255, 255) = 254
+    // in the TEXA combiner, which is why a == 255 alone misses most opaque
+    // fragments.
+    if (src.a < 0xFE) {
         ESP_FB_BLEND(gfx_output[idx], src);
     } else {
-        src.r = mul8(src.r, 0xFF);
-        src.g = mul8(src.g, 0xFF);
-        src.b = mul8(src.b, 0xFF);
+        const uint8_t a = src.a;
+        src.r = mul8(src.r, a);
+        src.g = mul8(src.g, a);
+        src.b = mul8(src.b, a);
     }
     ESP_FB_STORE(idx, src);
 }
@@ -1023,7 +1131,7 @@ static uint8_t census_sample1 = 11;
                     ESP_STAT_PASS(); \
                     ESP_CENSUS_PASS(); \
                     w = recip_approx(p[3]); /* the combiner will multiply by w any props it needs to persp correct */ \
-                    PLOT(idx, uz, COMBINE(w, p + 4)); \
+                    PLOT(idx, uz, COMBINE(w, p + 4, &ts0, &ts1)); \
                 } \
                 for (i = 2; i < nprops; ++i) p[i] += dp[i].x; \
                 ++idx; \
@@ -1094,7 +1202,7 @@ static uint8_t census_sample1 = 11;
                     ESP_STAT_PASS(); \
                     ESP_CENSUS_PASS(); \
                     w = recip_approx(p3f); /* un-perspective factor for the props */ \
-                    PLOT(idx, uz, COMBINE((int32_t) (w * 65536.f), p_f + 4)); \
+                    PLOT(idx, uz, COMBINE((int32_t) (w * 65536.f), p_f + 4, &ts0, &ts1)); \
                 } \
                 FIX_PROP_LIST(FIX_STEP, nprops) \
                 pz += dpz; \
@@ -1151,6 +1259,8 @@ static uint8_t census_sample1 = 11;
         dp[i].x = ((v2[i] - v0[i]) * ab.y - (v1[i] - v0[i]) * ac.y) * denom; \
         dp[i].y = ((v1[i] - v0[i]) * ac.x - (v2[i] - v0[i]) * ab.x) * denom; \
     } \
+    const struct TexState ts0 = tex_state_make(cur_tex[0]); \
+    const struct TexState ts1 = tex_state_make(cur_tex[1]); \
     if (!side) { \
         /* longer edge is on the left */ \
         const float dxdy_a = dxdy_ac; \
@@ -2002,17 +2112,12 @@ static void gfx_soft_tex_rect(int x0, int y0, int x1, int y1, const float u0, co
             (int) (dudx * 1000000.f), (int) (dvdy * 1000000.f),
             cur_tex[0]->w, cur_tex[0]->h);
 #endif
-    // gfx_pc hands us u/v in *texels*: u0 is uls/32 (S10.5) and dudx is
-    // dsdx/1024 (S5.10), i.e. texels per pixel. The sampler below wants
-    // normalised coordinates and multiplies by fw/fh itself, so convert here.
-    // Without this every pixel stepped a whole texture width and wrapped back
-    // to texel 0, which turned each glyph into a solid block.
-    const float fw = cur_tex[0]->fw;
-    const float fh = cur_tex[0]->fh;
-    const float nu0 = (fw > 0.f) ? u0 / fw : 0.f;
-    const float nv0 = (fh > 0.f) ? v0 / fh : 0.f;
-    const float ndu = (fw > 0.f) ? dudx / fw : 0.f;
-    const float ndv = (fh > 0.f) ? dvdy / fh : 0.f;
+    // gfx_pc hands us u/v already in texels (uls/32 etc.), which is what
+    // tex_sample_inline takes now. No normalisation needed.
+    const float nu0 = u0;
+    const float nv0 = v0;
+    const float ndu = dudx;
+    const float ndv = dvdy;
 
     x0 = imax(0, x0);
     y0 = imax(0, y0);

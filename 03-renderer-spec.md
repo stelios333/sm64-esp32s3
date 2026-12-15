@@ -355,7 +355,10 @@ blending and pack at the store.
 > The texcache deliberately stays RGBA8888. §6.1's RGBA5551 suggestion would
 > halve texel traffic, but it would also lose the texel alpha that the decal
 > combiners blend by, so it needs a 5-5-5-1 unpack that preserves alpha — not
-> the same change as the framebuffer format, and not measured yet.
+> the same change as the framebuffer format. Built and measured 2026-12-15:
+> the 16-bit cache costs **+3.2 % engine at 320x240** (the per-texel 5551→8888
+> unpack is ~9 cycles) and changes 0.13 % of pixels (IA shadows), so it was
+> reverted. See `bench/RESULTS.md` 2026-12-15 (later).
 
 ### 5.4 Blending in the 565 domain
 
@@ -472,7 +475,23 @@ config) but:
   of a 170 ms BOB frame (5.6 %) — the texel load is not where texture time
   goes, the float coordinate math in front of it is (34.4 ms). The cache-size
   argument (320 KB of PSRAM) still stands; the frame-time argument does not.
-  See `bench/RESULTS.md`, 2026-11-30 raster split.
+  See `bench/RESULTS.md`, 2026-11-30 raster split. *Built and measured
+  2026-12-15, and reverted:* the 16-bit cache is **+3.2 % engine at 320x240**
+  (+1.8 % at 160x2) — the unpack costs more than the narrower load saves —
+  and loses IA alpha (0.13 % of pixels). The idea only pays if the combiners
+  consume 5551 directly.
+> **Changed 2026-12-15.** `gfx_pc.c:gfx_push_triangle` now hands u/v to the
+> soft rasteriser in texel units instead of normalised coordinates, removing
+> the per-fragment multiply by `tex->fw`/`tex->fh` from `tex_sample_inline`
+> (the texrect path was updated to match; the 320x240 frame dump is
+> bit-identical). Each triangle also snapshots the `Texture` header into a
+> small local `TexState` (data pointer, width, wrap masks/modes) so the
+> compiler does not reload `.psram_bss` fields inside the fragment loop. Along
+> with the opaque-fragment fastpath (skip destination read/blend when alpha >=
+> 254) and `ESP_SOFT_STATS` now defaulting off, BOB 320x240 raster went
+> 60.283 -> 56.336 ms and engine 98.809 -> 93.886 ms (checksum `4e7549fe`
+> unchanged); 160x2+audio engine 66.580 -> 63.551 ms (checksum `13a47a70`).
+> Details: `bench/RESULTS.md` 2026-12-15 (Raster follow-up).
 - One sampler variant per wrap mode, as now (the existing `tex_sample_nearest_*`
   matrix is already good design — keep it, it costs nothing).
 - **Bilinear filtering: no.** Costs ~4 samples/px. Nearest only. The DOS port

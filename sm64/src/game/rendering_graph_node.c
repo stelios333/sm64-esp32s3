@@ -10,6 +10,9 @@
 #include "rendering_graph_node.h"
 #include "shadow.h"
 #include "sm64.h"
+#ifdef TARGET_ESP32
+#include "esp_soft_config.h"
+#endif
 
 /**
  * This file contains the code that processes the scene graph for rendering.
@@ -249,7 +252,13 @@ static void geo_process_perspective(struct GraphNodePerspective *node) {
         f32 aspect = (f32) gCurGraphNodeRoot->width / (f32) gCurGraphNodeRoot->height;
 #endif
 
-        guPerspective(mtx, &perspNorm, node->fov, aspect, node->near, node->far, 1.0f);
+        s16 far = node->far;
+#ifdef TARGET_ESP32
+        if (configDrawDistance > 0 && far > configDrawDistance) {
+            far = configDrawDistance;
+        }
+#endif
+        guPerspective(mtx, &perspNorm, node->fov, aspect, node->near, far, 1.0f);
         gSPPerspNormalize(gDisplayListHead++, perspNorm);
 
         gSPMatrix(gDisplayListHead++, VIRTUAL_TO_PHYSICAL(mtx), G_MTX_PROJECTION | G_MTX_LOAD | G_MTX_NOPUSH);
@@ -789,7 +798,13 @@ static s32 obj_is_in_view(struct GraphNodeObject *node, Mat4 matrix) {
     //  makes PU travel safe when the camera is locked on the main map.
     //  If Mario were rendered with a depth over 65536 it would cause overflow
     //  when converting the transformation matrix to a fixed point matrix.
-    if (matrix[3][2] < -20000.0f - cullingRadius) {
+    f32 maxObjDistance = 20000.0f;
+#ifdef TARGET_ESP32
+    if (configDrawDistance > 0 && maxObjDistance > (f32) configDrawDistance) {
+        maxObjDistance = (f32) configDrawDistance;
+    }
+#endif
+    if (matrix[3][2] < -maxObjDistance - cullingRadius) {
         return FALSE;
     }
 

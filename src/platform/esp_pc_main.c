@@ -357,6 +357,23 @@ static void audio_frame_join(void) {
 }
 #endif
 
+// The frame loop owns core 1 for the whole run, so IDLE1 only gets scheduled
+// when this task blocks. IDLE1 must run once inside the task watchdog's 5 s
+// window or the WDT aborts - and that abort is the correct signal for a wedged
+// frame, so the watchdog stays armed.
+//
+// Yielding every frame used to cost a whole 100 Hz tick: vTaskDelay(1) waits
+// 0-10 ms (mean ~5 ms) of wall time per frame, which is most of the frame-time
+// jitter in bench/RESULTS.md. Yield on a timer instead: one tick per second,
+// not one per frame. That gives IDLE1 a 5x margin under the watchdog and costs
+// <1 % of a frame, and a frame that really wedges still produces no yield, so
+// the watchdog still fires. A 30-frame 320x240 run (~6 s) still gets five
+// yields and cannot trip it.
+#ifndef SM64_FRAME_YIELD_US
+#define SM64_FRAME_YIELD_US 1000000
+#endif
+static int64_t sLastYieldUs;
+
 void sm64_produce_one_frame(void) {
     int64_t t0 = esp_timer_get_time();
     gfx_start_frame();
@@ -388,10 +405,12 @@ void sm64_produce_one_frame(void) {
 
     platform_frame_done();
 
-    // This loop owns the CPU for the whole run. FreeRTOS's idle task never
-    // gets scheduled, so the task watchdog would fire on any long frame; yield
-    // explicitly to keep the scheduler (and the UART driver's locks) alive.
-    vTaskDelay(1);
+    // Let IDLE1 run only when the watchdog needs it, not every frame.
+    const int64_t now = esp_timer_get_time();
+    if (now - sLastYieldUs >= (int64_t) SM64_FRAME_YIELD_US) {
+        sLastYieldUs = now;
+        vTaskDelay(1);
+    }
 }
 
 // ---------------------------------------------------------------------------

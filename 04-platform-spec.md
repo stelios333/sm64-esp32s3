@@ -442,8 +442,15 @@ Levers, in measured order:
 3. ~~22 050 Hz output~~ — **done and default (D22).** Cuts synthesis 27 %
    (51.7 → 37.7 ms/frame) and the frame mean 5 %; the block size had to scale
    with the rate or the synth's staging buffer overruns.
-4. **`esp-dsp`** for the FIR/resample inner loops — the S3 FPU makes a float
-   FIR a win.
+4. **`esp-dsp`** (v1.8.0 is already linked by the Arduino core) — checked
+   2026-12-15 against the measured op split: **no drop-in fit**. The envelope
+   mixer is 40 % of synth (6.3 of 15.8 ms/frame at 160×2 BOB, reverb off),
+   ADPCM 13 %, the 4-tap polyphase resampler 13 %, copies 4 %; esp-dsp has no
+   envelope mixer, no ADPCM decoder, and its fixed-decimation FIR / float
+   resamplers do not match the N64 fixed-point polyphase path. Only
+   `dsps_memcpy_aes3`/`memset_aes3` map (ceiling <0.7 ms). Speeding the synth
+   means bespoke S3 PIE code for `aEnvMixerImpl`/`aResampleImpl`, not esp-dsp.
+   Full split: `bench/RESULTS.md` 2026-12-15 (later still).
 5. **Drop the SFX player**, keep music, as a last resort.
 
 ---
@@ -496,6 +503,7 @@ Options that matter on this port:
 |---|---|---|
 | `screen_width` / `screen_height` | 240/180 | **must** match a compiled-in resolution set |
 | `draw_sky` | false | big fill win |
+| `draw_distance` | 6000 | view-space far plane in world units, 0 = level's own (up to 30000); measured −21 % engine at 320×240, see `bench/RESULTS.md` 2026-12-15 |
 | `texture_filtering` | false | must be false, no bilinear |
 | `enable_fog` | true | cheap; but configurable |
 | `enable_sound` | true | |
