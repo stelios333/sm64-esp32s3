@@ -3,6 +3,7 @@
 #include <string.h>
 #include <ultra64.h>
 
+#define MIXER_IMPL
 #include "mixer.h"
 
 #ifdef __SSE4_1__
@@ -31,53 +32,14 @@
 #define ROUND_DOWN_16(v) ((v) & ~0xf)
 
 #ifdef NEW_AUDIO_UCODE
-#define BUF_SIZE 2880
 #define BUF_U8(a) (rspa.buf.as_u8 + ((a) - 0x450))
 #define BUF_S16(a) (rspa.buf.as_s16 + ((a) - 0x450) / sizeof(int16_t))
 #else
-#define BUF_SIZE 2512
 #define BUF_U8(a) (rspa.buf.as_u8 + (a))
 #define BUF_S16(a) (rspa.buf.as_s16 + (a) / sizeof(int16_t))
 #endif
 
-static struct {
-    uint16_t in;
-    uint16_t out;
-    uint16_t nbytes;
-
-#ifdef NEW_AUDIO_UCODE
-    uint16_t vol[2];
-    uint16_t rate[2];
-    uint16_t vol_wet;
-    uint16_t rate_wet;
-#else
-    int16_t vol[2];
-
-    uint16_t dry_right;
-    uint16_t wet_left;
-    uint16_t wet_right;
-
-    int16_t target[2];
-    int32_t rate[2];
-
-    int16_t vol_dry;
-    int16_t vol_wet;
-#endif
-
-    ADPCM_STATE *adpcm_loop_state;
-
-    int16_t adpcm_table[8][2][8];
-
-#ifdef NEW_AUDIO_UCODE
-    uint16_t filter_count;
-    int16_t filter[8];
-#endif
-
-    union {
-        int16_t as_s16[BUF_SIZE / sizeof(int16_t)];
-        uint8_t as_u8[BUF_SIZE];
-    } buf;
-} rspa;
+struct MixerRspa rspa __attribute__((aligned(16)));
 
 static int16_t resample_table[64][4] = {
     {0x0c39, 0x66ad, 0x0d46, 0xffdf}, {0x0b39, 0x6696, 0x0e5f, 0xffd8},
@@ -115,12 +77,20 @@ static int16_t resample_table[64][4] = {
 };
 
 static inline int16_t clamp16(int32_t v) {
+#if defined(__XTENSA__)
+    // One instruction instead of two compares, two literal loads and a sext.
+    // Immediate 15 saturates to the signed 16-bit range.
+    int32_t r;
+    __asm__("clamps %0, %1, 15" : "=r"(r) : "r"(v));
+    return (int16_t)r;
+#else
     if (v < -0x8000) {
         return -0x8000;
     } else if (v > 0x7fff) {
         return 0x7fff;
     }
     return (int16_t)v;
+#endif
 }
 
 static inline int32_t clamp32(int64_t v) {
@@ -131,6 +101,67 @@ static inline int32_t clamp32(int64_t v) {
     }
     return (int32_t)v;
 }
+
+// Sign-extend the low four bits of x (Xtensa SEXT immediate 3). Used by the
+// ADPCM nibble unpacker; the C fallback is equivalent.
+static inline int32_t sext4(uint32_t x) {
+    return ((int32_t)(x << 28)) >> 28;
+}
+
+// Scalar envelope volume ramp: clamp32((int64_t)v * rate >> 16).
+// Inline mulsh/mull avoids the compiler's 64-bit compare gymnastics and the
+// common case (positive 16.16 volume, rate ~1) is just the h==0 path.
+static inline int32_t env_vol_step(int32_t v, int32_t rate) {
+#if defined(__XTENSA__)
+    uint32_t lo, hi;
+    __asm__(
+        "mulsh %1, %2, %3\n\t"
+        "mull %0, %2, %3\n\t"
+        : "=&r"(lo), "=&r"(hi)
+        : "r"(v), "r"(rate)
+    );
+    int32_t res = (int32_t)((hi << 16) | (lo >> 16));
+    int32_t h = (int32_t)hi >> 16;
+    if (__builtin_expect(h == 0, 1)) {
+        if (res < 0) res = 0x7fffffff;
+    } else if (h == -1) {
+        if (res >= 0) res = (int32_t)0x80000000u;
+    } else {
+        res = (h > 0) ? 0x7fffffff : (int32_t)0x80000000u;
+    }
+    return res;
+#else
+    return clamp32((int64_t)v * rate >> 16);
+#endif
+}
+
+#if defined(__XTENSA__)
+static inline void mixer_copy16(void *dst, const void *src, size_t n) {
+    if ((((uintptr_t)dst | (uintptr_t)src) & 15) == 0 && n >= 16) {
+        const uint8_t *ps = src;
+        uint8_t *pd = dst;
+        size_t blocks = n >> 4;
+        size_t done = blocks << 4;
+        __asm__ __volatile__(
+            "1:\n\t"
+            "ee.vld.128.ip q0, %[s], 16\n\t"
+            "ee.vst.128.ip q0, %[d], 16\n\t"
+            "addi %[n], %[n], -1\n\t"
+            "bnez %[n], 1b\n\t"
+            : [s] "+r"(ps), [d] "+r"(pd), [n] "+r"(blocks)
+            :
+            : "memory"
+        );
+        if (done != n) {
+            memcpy(pd, ps, n - done);
+        }
+        return;
+    }
+    memcpy(dst, src, n);
+}
+#else
+#define mixer_copy16 memcpy
+#endif
 
 void aClearBufferImpl(uint16_t addr, int nbytes) {
     nbytes = ROUND_UP_16(nbytes);
@@ -147,11 +178,11 @@ void aSaveBufferImpl(uint16_t source_addr, int16_t *dest_addr, uint16_t nbytes) 
 }
 #else
 void aLoadBufferImpl(const void *source_addr) {
-    memcpy(BUF_U8(rspa.in), source_addr, ROUND_UP_8(rspa.nbytes));
+    mixer_copy16(BUF_U8(rspa.in), source_addr, ROUND_UP_8(rspa.nbytes));
 }
 
 void aSaveBufferImpl(int16_t *dest_addr) {
-    memcpy(dest_addr, BUF_S16(rspa.out), ROUND_UP_8(rspa.nbytes));
+    mixer_copy16(dest_addr, BUF_S16(rspa.out), ROUND_UP_8(rspa.nbytes));
 }
 #endif
 
@@ -187,10 +218,10 @@ void aSetVolumeImpl(uint8_t flags, int16_t v, int16_t t, int16_t r) {
     } else {
         if (flags & A_LEFT) {
             rspa.target[0] = v;
-            rspa.rate[0] = (int32_t)((uint16_t)t << 16 | ((uint16_t)r));
+            rspa.rate[0] = (int32_t)(((uint32_t)(uint16_t)t << 16) | (uint32_t)(uint16_t)r);
         } else {
             rspa.target[1] = v;
-            rspa.rate[1] = (int32_t)((uint16_t)t << 16 | ((uint16_t)r));
+            rspa.rate[1] = (int32_t)(((uint32_t)(uint16_t)t << 16) | (uint32_t)(uint16_t)r);
         }
     }
 }
@@ -228,6 +259,28 @@ void aInterleaveImpl(uint16_t left, uint16_t right) {
     int16_t *l = BUF_S16(left);
     int16_t *r = BUF_S16(right);
     int16_t *d = BUF_S16(rspa.out);
+#if defined(__XTENSA__)
+    if (count > 0 && (((uintptr_t)l | (uintptr_t)r | (uintptr_t)d) & 15) == 0) {
+        const int16_t *pl = l;
+        const int16_t *pr = r;
+        int16_t *pd = d;
+        int blocks = count;
+        __asm__ __volatile__(
+            "1:\n\t"
+            "ee.vld.128.ip q0, %[l], 16\n\t"
+            "ee.vld.128.ip q1, %[r], 16\n\t"
+            "ee.vzip.16 q0, q1\n\t"
+            "ee.vst.128.ip q0, %[d], 16\n\t"
+            "ee.vst.128.ip q1, %[d], 16\n\t"
+            "addi %[n], %[n], -1\n\t"
+            "bnez %[n], 1b\n\t"
+            : [l] "+r"(pl), [r] "+r"(pr), [d] "+r"(pd), [n] "+r"(blocks)
+            :
+            : "memory"
+        );
+        return;
+    }
+#endif
     while (count > 0) {
         int16_t l0 = *l++;
         int16_t l1 = *l++;
@@ -425,8 +478,9 @@ void aADPCMdecImpl(uint8_t flags, ADPCM_STATE state) {
             int16_t prev2 = out[-2];
             int j, k;
             for (j = 0; j < 4; j++) {
-                ins[j * 2] = (((*in >> 4) << 28) >> 28) << shift;
-                ins[j * 2 + 1] = (((*in++ & 0xf) << 28) >> 28) << shift;
+                ins[j * 2] = (int16_t)(sext4((uint32_t)*in >> 4) << shift);
+                ins[j * 2 + 1] = (int16_t)(sext4((uint32_t)*in & 0xf) << shift);
+                in++;
             }
             for (j = 0; j < 8; j++) {
                 int32_t acc = tbl[0][j] * prev2 + tbl[1][j] * prev1 + (ins[j] << 11);
@@ -565,21 +619,24 @@ void aResampleImpl(uint8_t flags, uint16_t pitch, RESAMPLE_STATE state) {
     in += vgetq_lane_u16(vreinterpretq_u16_u32(acc_a), 1);
     pitch_accumulator = vgetq_lane_u16(vreinterpretq_u16_u32(acc_a), 0);
 #else
-    do {
-        for (i = 0; i < 8; i++) {
-            tbl = resample_table[pitch_accumulator * 64 >> 16];
-            sample = ((in[0] * tbl[0] + 0x4000) >> 15) +
-                     ((in[1] * tbl[1] + 0x4000) >> 15) +
-                     ((in[2] * tbl[2] + 0x4000) >> 15) +
-                     ((in[3] * tbl[3] + 0x4000) >> 15);
-            *out++ = clamp16(sample);
+    {
+        const uint32_t pitch2 = (uint32_t)pitch << 1;
+        do {
+            for (i = 0; i < 8; i++) {
+                tbl = resample_table[pitch_accumulator >> 10];
+                sample = ((in[0] * tbl[0] + 0x4000) >> 15) +
+                         ((in[1] * tbl[1] + 0x4000) >> 15) +
+                         ((in[2] * tbl[2] + 0x4000) >> 15) +
+                         ((in[3] * tbl[3] + 0x4000) >> 15);
+                *out++ = clamp16(sample);
 
-            pitch_accumulator += (pitch << 1);
-            in += pitch_accumulator >> 16;
-            pitch_accumulator %= 0x10000;
-        }
-        nbytes -= 8 * sizeof(int16_t);
-    } while (nbytes > 0);
+                pitch_accumulator += pitch2;
+                in += pitch_accumulator >> 16;
+                pitch_accumulator &= 0xffff;
+            }
+            nbytes -= 8 * sizeof(int16_t);
+        } while (nbytes > 0);
+    }
 #endif
 
     state[4] = (int16_t)pitch_accumulator;
@@ -592,6 +649,296 @@ void aResampleImpl(uint8_t flags, uint16_t pitch, RESAMPLE_STATE state) {
     state[5] = i;
     memcpy(state + 8, in, 8 * sizeof(int16_t));
 }
+
+#ifndef NEW_AUDIO_UCODE
+#if defined(__XTENSA__)
+// One 8-sample dry envelope mix on the S3 vector unit. Reads the 8 input and
+// dry samples, 8 int16 coefficients, and computes
+//   clamp16((dry * 0x7fff + in * coef + 0x4000) >> 15)
+// in four vector operations. Pointers must be 16-byte aligned (they advance
+// in 8-sample = 16-byte steps).
+static inline __attribute__((always_inline))
+void env_mix8_vec_dry(const int16_t *in, int16_t *dry, const int16_t *coefs) {
+    const int16_t *p_in = in;
+    const int16_t *p_coef = coefs;
+    const int16_t *p_dry_in = dry;
+    int16_t *p_dry_out = dry;
+    static const int16_t c32767 = 32767;
+    static const int16_t c4000 = 0x4000;
+    const int16_t *p_c4 = &c4000;
+    const int16_t *p_c15 = &c32767;
+    int32_t sh = 15;
+    __asm__ __volatile__(
+        "ee.vld.128.ip q0, %[in], 16\n\t"
+        "ee.vld.128.ip q1, %[coef], 16\n\t"
+        "ee.vld.128.ip q2, %[din], 16\n\t"
+        "ee.vldbc.16 q4, %[c4]\n\t"
+        "ee.vldbc.16 q5, %[c15]\n\t"
+        "ee.mov.s16.qacc q4\n\t"
+        "ee.vmulas.s16.qacc q0, q1\n\t"
+        "ee.vsmulas.s16.qacc q2, q5, 0\n\t"
+        "ee.srcmb.s16.qacc q3, %[sh], 0\n\t"
+        "ee.vst.128.ip q3, %[dout], 16\n\t"
+        : [in] "+r"(p_in), [coef] "+r"(p_coef), [din] "+r"(p_dry_in),
+          [dout] "+r"(p_dry_out), [c4] "+r"(p_c4), [c15] "+r"(p_c15),
+          [sh] "+r"(sh)
+        :
+        : "memory"
+    );
+}
+// Whole-channel vector envelope path for the common non-AUX case. All eight
+// volume lanes of the mixer's 8-sample interleaved recurrence are updated in
+// parallel on the PIE vector unit: clamp to target, compute the int16 dry
+// coefficients, update the 16.16 volume state (split into low/high 16-bit
+// vectors), and mix the 8 samples with the QACC dot-product instruction.
+static inline int env_vec_supported(const int32_t vols[8], int32_t rate,
+                                    int16_t target, int16_t vol_dry) {
+    if ((uint32_t)rate >= 0x20000u || target < 0 || vol_dry < 0) {
+        return 0;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (vols[i] < 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void env_mix_channel_vec_dry(const int16_t *in, int16_t *dry,
+                                    int32_t vols[8], int blocks,
+                                    int32_t rate, int16_t target,
+                                    int increasing, int16_t vol_dry) {
+    const int16_t *p_in = in;
+    int16_t *p_dry = dry;
+    int32_t *p_state = vols;
+    int all_sat = 1;
+    for (int i = 0; i < 8; i++) {
+        int32_t h = vols[i] >> 16;
+        if (increasing ? (h < target) : (h > target)) {
+            all_sat = 0;
+            break;
+        }
+    }
+    if (all_sat) {
+        // Every lane is already at (or past) the target in the ramp
+        // direction, so clamping before the coefficient calculation pins H
+        // to target for every block. The dry coefficient is constant, and
+        // each block ends at the same post-step state:
+        // clamp32((int64_t)(target << 16) * rate >> 16) ==
+        // clamp32((int64_t)target * rate). Compute that once for all lanes.
+        int16_t coef = (int16_t)((((int32_t)target * vol_dry) + 0x4000) >> 15);
+        int16_t bias = 0x4000;
+        int16_t mx = 0x7fff;
+        int32_t sh = 15;
+        int32_t tv = clamp32((int64_t)target * rate);
+        for (int i = 0; i < 8; i++) {
+            vols[i] = tv;
+        }
+        int n = blocks;
+        const int16_t *ps = in;
+        const int16_t *pdin = dry;
+        int16_t *pdout = dry;
+        const int16_t *pcoef = &coef;
+        const int16_t *pbias = &bias;
+        const int16_t *pmax = &mx;
+        __asm__ __volatile__(
+            "ee.vldbc.16 q0, %[pcoef]\n\t"
+            "ee.vldbc.16 q5, %[pbias]\n\t"
+            "ee.vldbc.16 q6, %[pmax]\n\t"
+            "1:\n\t"
+            "ee.vld.128.ip q1, %[in], 16\n\t"
+            "ee.vld.128.ip q2, %[din], 16\n\t"
+            "ee.mov.s16.qacc q5\n\t"
+            "ee.vmulas.s16.qacc q1, q0\n\t"
+            "ee.vsmulas.s16.qacc q2, q6, 0\n\t"
+            "ee.srcmb.s16.qacc q3, %[sh], 0\n\t"
+            "ee.vst.128.ip q3, %[dout], 16\n\t"
+            "addi %[n], %[n], -1\n\t"
+            "bnez %[n], 1b\n\t"
+            : [in] "+r"(ps), [din] "+r"(pdin), [dout] "+r"(pdout),
+              [n] "+r"(n), [sh] "+r"(sh)
+            : [pcoef] "r"(pcoef), [pbias] "r"(pbias), [pmax] "r"(pmax)
+            : "memory"
+        );
+        return;
+    }
+    uint32_t rh = (uint32_t)rate >> 16;
+    int32_t sh15 = 15;
+    uint32_t sar_save = 0;
+    uint32_t tmp = 0;
+    int16_t c[8];
+    c[0] = target;
+    c[1] = vol_dry;
+    c[2] = (int16_t)(uint16_t)rate;
+    c[3] = 0x4000;
+    c[4] = 0x7fff;
+    const int16_t *pbase = c;
+    __asm__ __volatile__(
+        "rsr.sar %[sarsave]\n\t"
+        "ee.vld.128.ip q0, %[state], 16\n\t"
+        "ee.vld.128.ip q1, %[state], 16\n\t"
+        "addi %[state], %[state], -32\n\t"
+        "ee.vunzip.16 q0, q1\n\t"
+        "addi %[tmp], %[pbase], 6\n\t"
+        "ee.vldbc.16 q6, %[tmp]\n\t"
+        "addi %[tmp], %[pbase], 8\n\t"
+        "ee.vldbc.16 q7, %[tmp]\n\t"
+        "1:\n\t"
+        "addi %[tmp], %[pbase], 0\n\t"
+        "ee.vldbc.16 q2, %[tmp]\n\t"
+        "beqz %[inc], 2f\n\t"
+        "ee.vcmp.gt.s16 q3, q1, q2\n\t"
+        "ee.vmin.s16 q1, q1, q2\n\t"
+        "ee.notq q3, q3\n\t"
+        "ee.andq q0, q0, q3\n\t"
+        "j 3f\n\t"
+        "2:\n\t"
+        "ee.vcmp.lt.s16 q3, q1, q2\n\t"
+        "ee.vmax.s16 q1, q1, q2\n\t"
+        "ee.notq q3, q3\n\t"
+        "ee.andq q0, q0, q3\n\t"
+        "3:\n\t"
+        "addi %[tmp], %[pbase], 2\n\t"
+        "ee.vldbc.16 q2, %[tmp]\n\t"
+        "ee.mov.s16.qacc q6\n\t"
+        "ee.vmulas.s16.qacc q1, q2\n\t"
+        "ee.srcmb.s16.qacc q3, %[sh15], 0\n\t"
+        "ee.vld.128.ip q4, %[in], 16\n\t"
+        "ee.vld.128.ip q5, %[dry], 16\n\t"
+        "ee.mov.s16.qacc q6\n\t"
+        "ee.vmulas.s16.qacc q4, q3\n\t"
+        "ee.vsmulas.s16.qacc q5, q7, 0\n\t"
+        "ee.srcmb.s16.qacc q3, %[sh15], 0\n\t"
+        "addi %[tmp], %[dry], -16\n\t"
+        "ee.vst.128.ip q3, %[tmp], 16\n\t"
+        "addi %[tmp], %[pbase], 4\n\t"
+        "ee.vldbc.16 q2, %[tmp]\n\t"
+        "movi %[tmp], 16\n\t"
+        "wsr.sar %[tmp]\n\t"
+        "ee.vmul.u16 q3, q1, q2\n\t"
+        "ee.vmul.u16 q4, q0, q2\n\t"
+        "movi %[tmp], 0\n\t"
+        "wsr.sar %[tmp]\n\t"
+        "ee.vmul.u16 q2, q1, q2\n\t"
+        "ee.vzip.16 q2, q3\n\t"
+        "ee.zero.q q5\n\t"
+        "ee.vzip.16 q4, q5\n\t"
+        "ee.vadds.s32 q2, q2, q4\n\t"
+        "ee.vadds.s32 q3, q3, q5\n\t"
+        "beqz %[rh], 4f\n\t"
+        "ee.vzip.16 q0, q1\n\t"
+        "ee.vadds.s32 q2, q2, q0\n\t"
+        "ee.vadds.s32 q3, q3, q1\n\t"
+        "4:\n\t"
+        "ee.vunzip.16 q2, q3\n\t"
+        "mv.qr q0, q2\n\t"
+        "mv.qr q1, q3\n\t"
+        "addi %[blocks], %[blocks], -1\n\t"
+        "bnez %[blocks], 1b\n\t"
+        "ee.vzip.16 q0, q1\n\t"
+        "ee.vst.128.ip q0, %[state], 16\n\t"
+        "ee.vst.128.ip q1, %[state], 16\n\t"
+        "wsr.sar %[sarsave]\n\t"
+        : [in] "+r"(p_in), [dry] "+r"(p_dry), [state] "+r"(p_state),
+          [blocks] "+r"(blocks), [sarsave] "+r"(sar_save), [tmp] "+r"(tmp),
+          [sh15] "+r"(sh15)
+        : [pbase] "r"(pbase), [inc] "r"(increasing), [rh] "r"(rh)
+        : "memory"
+    );
+}
+#endif
+
+// Scalar aEnvMixer helpers. The active US ucode uses the old AI/ENVMIX_STATE
+// interface; flags is A_INIT/A_CONTINUE and optionally A_AUX. Splitting the
+// A_AUX test and the rate-direction test out of the per-sample loop removes
+// several branches and lets the 8-sample block stay in registers.
+static inline __attribute__((always_inline))
+void env_mix_channel_8_dry(const int16_t *in, int16_t *dry, int32_t *vols,
+                           const int32_t rate, const int16_t target,
+                           const int increasing, const int16_t vol_dry) {
+#if defined(__XTENSA__)
+    if ((((uintptr_t)in | (uintptr_t)dry) & 15) == 0) {
+        int16_t coefs[8] __attribute__((aligned(16)));
+        if (increasing) {
+            for (int i = 0; i < 8; i++) {
+                int32_t v = vols[i];
+                if ((v >> 16) > target) v = (int32_t)target * 65536;
+                coefs[i] = (int16_t)((((v >> 16) * vol_dry) + 0x4000) >> 15);
+                vols[i] = env_vol_step(v, rate);
+            }
+        } else {
+            for (int i = 0; i < 8; i++) {
+                int32_t v = vols[i];
+                if ((v >> 16) < target) v = (int32_t)target * 65536;
+                coefs[i] = (int16_t)((((v >> 16) * vol_dry) + 0x4000) >> 15);
+                vols[i] = env_vol_step(v, rate);
+            }
+        }
+        env_mix8_vec_dry(in, dry, coefs);
+        return;
+    }
+#endif
+    if (increasing) {
+        for (int i = 0; i < 8; i++) {
+            int32_t v = vols[i];
+            if ((v >> 16) > target) {
+                v = (int32_t) target * 65536;
+            }
+            const int32_t coef = (((v >> 16) * vol_dry) + 0x4000) >> 15;
+            const int32_t out = (int32_t)dry[i] + (((int32_t)in[i] * coef + 0x4000 - (int32_t)dry[i]) >> 15);
+            dry[i] = clamp16(out);
+            vols[i] = env_vol_step(v, rate);
+        }
+    } else {
+        for (int i = 0; i < 8; i++) {
+            int32_t v = vols[i];
+            if ((v >> 16) < target) {
+                v = (int32_t) target * 65536;
+            }
+            const int32_t coef = (((v >> 16) * vol_dry) + 0x4000) >> 15;
+            const int32_t out = (int32_t)dry[i] + (((int32_t)in[i] * coef + 0x4000 - (int32_t)dry[i]) >> 15);
+            dry[i] = clamp16(out);
+            vols[i] = env_vol_step(v, rate);
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+void env_mix_channel_8_aux(const int16_t *in, int16_t *dry, int16_t *wet,
+                           int32_t *vols, const int32_t rate,
+                           const int16_t target, const int increasing,
+                           const int16_t vol_dry, const int16_t vol_wet) {
+    if (increasing) {
+        for (int i = 0; i < 8; i++) {
+            int32_t v = vols[i];
+            if ((v >> 16) > target) {
+                v = (int32_t) target * 65536;
+            }
+            const int32_t coef = (((v >> 16) * vol_dry) + 0x4000) >> 15;
+            const int32_t out = (int32_t)dry[i] + (((int32_t)in[i] * coef + 0x4000 - (int32_t)dry[i]) >> 15);
+            dry[i] = clamp16(out);
+            const int32_t coef_w = (((v >> 16) * vol_wet) + 0x4000) >> 15;
+            const int32_t out_w = (int32_t)wet[i] + (((int32_t)in[i] * coef_w + 0x4000 - (int32_t)wet[i]) >> 15);
+            wet[i] = clamp16(out_w);
+            vols[i] = env_vol_step(v, rate);
+        }
+    } else {
+        for (int i = 0; i < 8; i++) {
+            int32_t v = vols[i];
+            if ((v >> 16) < target) {
+                v = (int32_t) target * 65536;
+            }
+            const int32_t coef = (((v >> 16) * vol_dry) + 0x4000) >> 15;
+            const int32_t out = (int32_t)dry[i] + (((int32_t)in[i] * coef + 0x4000 - (int32_t)dry[i]) >> 15);
+            dry[i] = clamp16(out);
+            const int32_t coef_w = (((v >> 16) * vol_wet) + 0x4000) >> 15;
+            const int32_t out_w = (int32_t)wet[i] + (((int32_t)in[i] * coef_w + 0x4000 - (int32_t)wet[i]) >> 15);
+            wet[i] = clamp16(out_w);
+            vols[i] = env_vol_step(v, rate);
+        }
+    }
+}
+#endif
 
 #ifdef NEW_AUDIO_UCODE
 void aEnvSetup1Impl(uint8_t initial_vol_wet, uint16_t rate_wet, uint16_t rate_left, uint16_t rate_right) {
@@ -827,7 +1174,7 @@ void aEnvMixerImpl(uint8_t flags, ENVMIX_STATE state) {
     int16_t vol_dry, vol_wet;
 
     int32_t step_diff[2];
-    int32_t vols[2][8];
+    int32_t vols[2][8] __attribute__((aligned(16)));
 
     int c, i;
 
@@ -856,36 +1203,45 @@ void aEnvMixerImpl(uint8_t flags, ENVMIX_STATE state) {
         vol_wet = state[39];
     }
 
-    do {
-        for (c = 0; c < 2; c++) {
-            for (i = 0; i < 8; i++) {
-                if ((rate[c] >> 16) > 0) {
-                    // Increasing volume
-                    if ((vols[c][i] >> 16) > target[c]) {
-                        vols[c][i] = target[c] << 16;
-                    }
-                } else {
-                    // Decreasing volume
-                    if ((vols[c][i] >> 16) < target[c]) {
-                        vols[c][i] = target[c] << 16;
-                    }
-                }
-                dry[c][i] = clamp16((dry[c][i] * 0x7fff + in[i] * (((vols[c][i] >> 16) * vol_dry + 0x4000) >> 15) + 0x4000) >> 15);
-                if (flags & A_AUX) {
-                    wet[c][i] = clamp16((wet[c][i] * 0x7fff + in[i] * (((vols[c][i] >> 16) * vol_wet + 0x4000) >> 15) + 0x4000) >> 15);
-                }
-                vols[c][i] = clamp32((int64_t)vols[c][i] * rate[c] >> 16);
-            }
-
-            dry[c] += 8;
-            if (flags & A_AUX) {
+    if (flags & A_AUX) {
+        do {
+            for (c = 0; c < 2; c++) {
+                env_mix_channel_8_aux(in, dry[c], wet[c], vols[c], rate[c],
+                                      target[c], (rate[c] >> 16) > 0,
+                                      vol_dry, vol_wet);
+                dry[c] += 8;
                 wet[c] += 8;
             }
-        }
-
-        nbytes -= 16;
-        in += 8;
-    } while (nbytes > 0);
+            nbytes -= 16;
+            in += 8;
+        } while (nbytes > 0);
+    } else {
+#if defined(__XTENSA__)
+        if ((((uintptr_t)in | (uintptr_t)dry[0] | (uintptr_t)dry[1]) & 15) == 0
+            && env_vec_supported(vols[0], rate[0], target[0], vol_dry)
+            && env_vec_supported(vols[1], rate[1], target[1], vol_dry)) {
+            int blocks = nbytes > 0 ? (nbytes + 15) >> 4 : 1;
+            env_mix_channel_vec_dry(in, dry[0], vols[0], blocks, rate[0],
+                                    target[0], (rate[0] >> 16) > 0, vol_dry);
+            env_mix_channel_vec_dry(in, dry[1], vols[1], blocks, rate[1],
+                                    target[1], (rate[1] >> 16) > 0, vol_dry);
+            in += blocks * 8;
+            dry[0] += blocks * 8;
+            dry[1] += blocks * 8;
+            nbytes = 0;
+        } else
+#endif
+        do {
+            for (c = 0; c < 2; c++) {
+                env_mix_channel_8_dry(in, dry[c], vols[c], rate[c],
+                                      target[c], (rate[c] >> 16) > 0,
+                                      vol_dry);
+                dry[c] += 8;
+            }
+            nbytes -= 16;
+            in += 8;
+        } while (nbytes > 0);
+    }
 
     memcpy(state, vols[0], 32);
     memcpy(state + 16, vols[1], 32);

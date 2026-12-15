@@ -1,3 +1,4 @@
+#include <string.h>
 #include <ultra64.h>
 
 #include "heap.h"
@@ -30,6 +31,11 @@ u8 sReverbDownsampleRateLog; // never read
 struct SoundAllocPool gAudioSessionPool;
 struct SoundAllocPool gAudioInitPool;
 struct SoundAllocPool gNotesAndBuffersPool;
+
+#if defined(VERSION_JP) || defined(VERSION_US)
+struct Note gInternalNotes[MAX_INTERNAL_AUDIO_NOTES] __attribute__((aligned(16)));
+struct NoteSynthesisBuffers gInternalNoteSynthBuffers[MAX_INTERNAL_AUDIO_NOTES] __attribute__((aligned(16)));
+#endif
 u8 sAudioHeapPad[0x20]; // probably two unused pools
 struct SoundAllocPool gSeqAndBankPool;
 struct SoundAllocPool gPersistentCommonPool;
@@ -1311,7 +1317,20 @@ void audio_reset_session(void) {
     }
 #endif
 
+#if defined(VERSION_JP) || defined(VERSION_US)
+    if (gMaxSimultaneousNotes <= MAX_INTERNAL_AUDIO_NOTES) {
+        gNotes = gInternalNotes;
+        // These arrays are static BSS rather than soundAlloc(), so they are
+        // not re-zeroed when a new audio session starts. Maintain the old
+        // soundAlloc() guarantee for note state and synthesis buffers.
+        memset(gInternalNotes, 0, sizeof(gInternalNotes));
+        memset(gInternalNoteSynthBuffers, 0, sizeof(gInternalNoteSynthBuffers));
+    } else {
+        gNotes = soundAlloc(&gNotesAndBuffersPool, gMaxSimultaneousNotes * sizeof(struct Note));
+    }
+#else
     gNotes = soundAlloc(&gNotesAndBuffersPool, gMaxSimultaneousNotes * sizeof(struct Note));
+#endif
     note_init_all();
     init_note_free_list();
 

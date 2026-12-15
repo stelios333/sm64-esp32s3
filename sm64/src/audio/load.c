@@ -198,6 +198,17 @@ void decrease_sample_dma_ttls() {
 }
 
 void *dma_sample_data(uintptr_t devAddr, u32 size, s32 arg2, u8 *dmaIndexRef) {
+#if defined(__XTENSA__) && defined(VERSION_US)
+    // "ROM" and the DMA buffers are both ordinary PSRAM here, and the real
+    // copy is done by aLoadBuffer() straight into DMEM. Returning the source
+    // address directly avoids a redundant 1.3 KB PSRAM->PSRAM memcpy for
+    // every rotated DMA slot. The caller still masks the low four address
+    // bits before aLoadBuffer(), matching the old rounded-down DMA source.
+    (void) size;
+    (void) arg2;
+    (void) dmaIndexRef;
+    return (void *) devAddr;
+#endif
     s32 hasDma = FALSE;
     struct SharedDma *dma;
     uintptr_t dmaDevAddr;

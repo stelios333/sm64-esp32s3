@@ -154,12 +154,14 @@ void exec_display_list(struct SPTask *spTask) {
 // One block is ~17 ms of audio, not a fixed number of samples. The engine
 // splits a block into gAudioUpdatesPerFrame chunks and each chunk has to fit
 // DEFAULT_LEN_1CH (0x140 bytes = 160 mono samples) in the staging buffers, so
-// the block has to scale with the synthesis rate: 544 samples at 32 kHz, 374
+// the block has to scale with the synthesis rate: 544 samples at 32 kHz, 376
 // at 22.05 kHz. Feeding 544 at 22.05 kHz made 3 chunks of 181 samples, overran
 // the staging buffer and corrupted static data (seen as gfx_rapi == 0 in
 // gfx_flush). See D22.
-#define SAMPLES_HIGH ((ESP_AUDIO_SAMPLE_RATE * 17) / 1000)
-#define SAMPLES_LOW  ((ESP_AUDIO_SAMPLE_RATE * 33) / 2000)
+// Round the block up to a multiple of 4 samples (8 bytes stereo): the ring
+// copy and save paths need 16-byte-aligned blocks to use the vector copy.
+#define SAMPLES_HIGH ((((ESP_AUDIO_SAMPLE_RATE * 17) / 1000) + 3) & ~3)
+#define SAMPLES_LOW  ((((ESP_AUDIO_SAMPLE_RATE * 33) / 2000) + 3) & ~3)
 
 // Two PCM blocks: the classic PC-port pacing, sized for a ~16 ms frame at
 // 32 kHz (17 ms of audio per block). SAMPLES_HIGH/LOW scale with
@@ -170,7 +172,7 @@ void exec_display_list(struct SPTask *spTask) {
 #define AUDIO_SCRATCH __attribute__((section(".psram_bss")))
 
 static void audio_produce_blocks(u32 num_audio_samples) {
-    static s16 audio_buffer[SAMPLES_HIGH * 2 * 2] AUDIO_SCRATCH;
+    static s16 audio_buffer[SAMPLES_HIGH * 2 * 2] AUDIO_SCRATCH __attribute__((aligned(16)));
     for (int i = 0; i < 2; i++) {
         create_next_audio_buffer(audio_buffer + i * (num_audio_samples * 2),
                                  num_audio_samples);
@@ -195,7 +197,7 @@ static void audio_produce_blocks(u32 num_audio_samples) {
 // Voices the mixer can carry and still stay faster than real time. The cost is
 // in samples: a 544-sample block costs ~2.3 ms plus ~1.0 ms per voice. At
 // 32 kHz that is 17 ms of audio (10 voices ~0.7x real time, 12 ~0.82x); at
-// 22.05 kHz the block is 374 samples for the same 17 ms and costs 31 % less,
+// 22.05 kHz the block is 376 samples for the same 17 ms and costs 31 % less,
 // so the cap has more headroom. It stays at 10 because extra voices are not
 // audible on this speaker and the note pools are sized by it. See D18/D22.
 #ifndef ESP_AUDIO_MAX_NOTES
@@ -225,7 +227,7 @@ static volatile uint32_t sLastKickUs;
 static volatile uint32_t sMaxKickUs;
 static volatile uint32_t sLastKickBlocks;
 static volatile uint32_t sSlowKicks;
-static s16 sAudioSynthBuf[SAMPLES_HIGH * 2] AUDIO_SCRATCH;
+static s16 sAudioSynthBuf[SAMPLES_HIGH * 2] AUDIO_SCRATCH __attribute__((aligned(16)));
 
 // How many note slots are in use. A number that climbs over time means notes
 // are leaking, which makes every synthesis block more expensive.

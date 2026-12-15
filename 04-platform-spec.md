@@ -334,8 +334,10 @@ driver also raises GPIO10, but the audio path does it independently.
 
 **22.05 kHz** stereo s16 (D22). The synthesiser is told the same rate through
 `gAudioSessionPresets[].frequency`, so the engine resamples its 32 kHz assets
-and pitch is unchanged. The game produces **17 ms blocks**: 374 samples
-(1,496 bytes) at 22.05 kHz, 544 samples (2,176 bytes) at the old 32 kHz. The
+and pitch is unchanged. The game produces **17 ms blocks**: 376 samples
+(1,504 bytes) at 22.05 kHz (374 rounded up to a multiple of 4 samples so the
+PIE copy/volume paths stay 16-byte aligned), 544 samples (2,176 bytes) at the
+old 32 kHz. The
 count scales with the rate on purpose — see the `DEFAULT_LEN_1CH` note below.
 The I2S driver is the IDF `i2s_std` API (Arduino core 3.x deprecated the old
 `driver/i2s.h`):
@@ -452,6 +454,22 @@ Levers, in measured order:
    means bespoke S3 PIE code for `aEnvMixerImpl`/`aResampleImpl`, not esp-dsp.
    Full split: `bench/RESULTS.md` 2026-12-15 (later still).
 5. **Drop the SFX player**, keep music, as a last resort.
+
+**Implemented audio pass (2026-12-15).** Synthesis is now **7.97 ms/frame**
+(was 15.13 ms, -47.3 %) on 160×2 BOB with reverb off; engine 63.55 → 57.65 ms,
+raster 29.13 → 23.16 ms (less core-0/PSRAM contention), wall 64.03 → 58.11 ms,
+checksum `13a47a70` unchanged, **0 dropped audio**. The pass uses Xtensa `clamps`
+for `clamp16`, `mulsh`/`mull` for the envelope ramp, a PIE 8-lane vector
+envelope recurrence with a saturated fast path and PIE `qacc` dry mix, inlined
+US command setters, PIE `mixer_copy16`/interleave, a direct PSRAM sample DMA
+bypass, 16-byte-aligned ring/synth buffers with PIE volume scaling, and
+internal-DRAM note/synthesis storage (up to 20 notes, heap fallback kept).
+Host mixer harness bit-exact; temporary randomized board selftest `fails=0`
+(removed from shipping source). 320×240 silent checksum `4e7549fe` unchanged;
+free-run 510+ frames with `slow 0`, `dropped 0`. Scalar ADPCM/resampler
+unrolling was slower and reverted; PIE ADPCM remains unshipped pending
+overflow-equivalence proof. Full table: `bench/RESULTS.md` 2026-12-15 (audio
+pass).
 
 ---
 

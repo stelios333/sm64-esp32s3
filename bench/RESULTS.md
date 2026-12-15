@@ -22,6 +22,70 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-15 (audio pass)  PIE envelope mixer, DMA bypass, aligned buffers: synth 15.13 -> 7.97 ms
+
+Board-only pass on top of `a5a5111` (BOB 30 frames, `tdeck-soft-160x2-nosky`,
+`-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_FRAME_PROFILE`, 22.05 kHz, reverb off,
+draw distance 6000, no temporary profiling flags). The mixer was checked
+against the scalar path with the host harness (`adpcm=35e396e2
+resample=30d03259 env=236243b2`), the periodic checksum is unchanged and
+dropped audio stays 0.
+
+### Measured result (160x2 + audio, profile build)
+
+| 160x2+audio | before (2026-12-15 raster follow-up) | **after audio pass** | delta |
+|---|---|---|---|
+| engine | 63.551 ms | **57.65 ms** | -5.90 (-9.3 %) |
+| raster | 29.125 | **23.16** | -5.96 (-20.5 %) |
+| wall / fps | 64.032 / 15.616 | **58.11 / 17.21** | +10.2 % fps |
+| audio synth | 15.128 ms | **7.97 ms** | -7.16 (-47.3 %) |
+| dropped / checksum | 0 / `13a47a70` | **0 / `13a47a70`** | unchanged |
+
+Two runs were 57.654/57.655 ms engine, 23.177/23.148 ms raster, 58.105/58.113
+ms wall, synth 7.969/7.989 ms. The raster falls ~6 ms even though no raster
+code changed: lowering synthesis time and PSRAM traffic on core 0 cuts
+contention with the core-1 rasteriser (`start` 28 us, `end` 8.03 ms,
+`join` 5-6 us). Free-run build
+(`-DSM64_BOOT_LEVEL=LEVEL_BOB -DSM64_FREE_RUN`) ran 510+ frames with
+synthesis averaging 7.1-7.2 ms, `slow 0`, `dropped 0` in every report.
+At 320x240 silent, the same audio tree gives the unchanged `4e7549fe` checksum
+(engine 93.445 ms, raster 56.215 ms; baseline 93.886/56.336, within run noise).
+
+### What changed
+
+- **Envelope mixer (the 40 % op).** `clamp16` uses Xtensa `clamps`;
+  `env_vol_step` uses `mulsh`/`mull`; the dry ramp uses the equivalent
+  fused form and a PIE `qacc` 8-sample dry mix. The whole-channel envelope
+  keeps the 8 volume lanes in a PIE vector recurrence (`ee.vmul.u16`,
+  `vzip`/`vunzip`, `vadds.s32`) and has a constant-coefficient fast path once
+  every lane is pinned at the target (the common steady state). The host
+  mixer harness is bit-exact against the scalar baseline, and a temporary
+  on-board randomized vector-envelope selftest reported `fails=0` (removed
+  before this measurement).
+- **Command/copy overhead.** The active US `aSetBuffer`/`aSetVolume`/`aSetLoop`
+  setters are inlined through `mixer.h` around the shared `rspa` struct;
+  load/save use a 16-byte `ee.vld.128`/`ee.vst.128` `mixer_copy16`, and
+  interleave uses PIE `vzip.16`.
+- **Sample DMA bypass.** `dma_sample_data()` returns the PSRAM source pointer
+  directly on Xtensa US: the real copy into DMEM is the following
+  `aLoadBuffer()`, so the old 1.3 KB PSRAM-to-PSRAM slot copy was redundant.
+- **Ring/buffer alignment and volume.** `ring_copy_in()` scales with PIE
+  `ee.vmul.s16` (SAR15); ring and synth buffers are 16-byte aligned and
+  `SAMPLES_HIGH/LOW` are rounded up to a multiple of 4 samples (8 bytes
+  stereo) so the vector paths trigger without changing the audio rate.
+- **Note/synthesis placement and clutter.** Up to 20 `Note` and
+  `NoteSynthesisBuffers` objects live in internal DRAM (`gInternalNotes` /
+  `gInternalNoteSynthBuffers`) with the heap fallback preserved; unused
+  Goddard `sHilites`/`sGdDLArray` moved to `.psram_bss`. US
+  `note_set_frequency()` is redundant and replaced by a direct
+  `note->frequency = frequency`.
+- **Kept/reverted.** Scalar ADPCM/resampler loop unrolling was measured slower
+  and reverted to the baseline loops. A PIE ADPCM decoder was prototyped but
+  not shipped: its 8-lane accumulator would have to prove equivalence to the
+  scalar 40-bit/32-bit overflow path before it can be trusted.
+
+---
+
 ## 2026-12-15  Raster: stats off by default, opaque fastpath, texel coords, TexState
 
 Follow-up to the raster decomposition in the sections above (all BOB 30 frames,

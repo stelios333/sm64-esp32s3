@@ -152,7 +152,9 @@ static struct GdColour sAmbScaleColour;       // @ 801BB190
 static struct GdColour sLightScaleColours[2]; // @ 801BB1A0
 static struct LightDirVec sLightDirections[2];
 static s32 sLightId;
-static Hilite sHilites[600];
+// Not used by the SM64 renderer on this port and large; keep it in PSRAM so
+// internal DRAM is available for hot audio state (see heap.c gInternalNotes).
+static Hilite sHilites[600] __attribute__((section(".psram_bss")));
 static struct GdVec3f D_801BD758;
 static struct GdVec3f D_801BD768; // had to migrate earlier
 static u32 D_801BD774;
@@ -163,7 +165,7 @@ static struct GdDisplayList *sDynamicMainDls[2]; // @ 801BD7B0
 static struct GdDisplayList *sGdDlStash;    // @ 801BD7B8
 static struct GdDisplayList *sMHeadMainDls[2]; // @ 801BD7C0; two DLs, double buffered one per frame - seem to be basic dls that branch to actual lists?
 static struct GdDisplayList *sViewDls[3][2];       // I guess? 801BD7C8 -> 801BD7E0?
-static struct GdDisplayList *sGdDLArray[MAX_GD_DLS]; // @ 801BD7E0; indexed by dl number (gddl+0x44)
+static struct GdDisplayList *sGdDLArray[MAX_GD_DLS] __attribute__((section(".psram_bss"))); // @ 801BD7E0; indexed by dl number (gddl+0x44)
 static s32 sPickBufLen;                              // @ 801BE780
 static s32 sPickBufPosition;                         // @ 801BE784
 static s16 *sPickBuf;                                // @ 801BE788

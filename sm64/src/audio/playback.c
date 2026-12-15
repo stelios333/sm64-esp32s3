@@ -621,7 +621,7 @@ void process_notes(void) {
             frequency = (frequency < cap ? frequency : cap);
             scale *= 4.3498e-5f; // ~1 / 23000
             velocity = velocity * scale * scale;
-            note_set_frequency(note, frequency);
+            note->frequency = frequency;
             note_set_vel_pan_reverb(note, velocity, pan, reverbVol);
             continue;
         }
@@ -1466,7 +1466,11 @@ void note_init_all(void) {
 #elif defined(VERSION_EU)
         note->synthesisState.synthesisBuffers = soundAlloc(&gNotesAndBuffersPool, sizeof(struct NoteSynthesisBuffers));
 #else
-        note->synthesisBuffers = soundAlloc(&gNotesAndBuffersPool, sizeof(struct NoteSynthesisBuffers));
+        if (gNotes == gInternalNotes) {
+            note->synthesisBuffers = &gInternalNoteSynthBuffers[i];
+        } else {
+            note->synthesisBuffers = soundAlloc(&gNotesAndBuffersPool, sizeof(struct NoteSynthesisBuffers));
+        }
 #endif
     }
 }

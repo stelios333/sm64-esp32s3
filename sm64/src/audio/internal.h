@@ -741,6 +741,15 @@ struct NoteSynthesisBuffers
 #endif
 };
 
+#if defined(VERSION_JP) || defined(VERSION_US)
+// Internal-DRAM storage for the hottest per-note audio state. Keeps the note
+// array and its synthesis state out of the PSRAM audio heap; heap.c falls back
+// to the old pool allocation if a preset needs more than this many notes.
+#define MAX_INTERNAL_AUDIO_NOTES 20
+extern struct Note gInternalNotes[MAX_INTERNAL_AUDIO_NOTES];
+extern struct NoteSynthesisBuffers gInternalNoteSynthBuffers[MAX_INTERNAL_AUDIO_NOTES];
+#endif
+
 #ifdef VERSION_EU
 struct ReverbSettingsEU
 {

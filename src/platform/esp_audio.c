@@ -80,7 +80,57 @@ static void ring_copy_in(uint8_t *dst, const uint8_t *src, size_t n) {
     // half by one amount and the second half by another.
     const int shift = s_volume_shift;
     size_t samples = n / 2;
-    for (size_t i = 0; i < samples; i++) {
+    size_t done = 0;
+#if defined(__XTENSA__)
+    // The synthesis buffer and the ring both advance by a multiple of 16 bytes
+    // in normal operation. Volume is an arithmetic right shift of each sample,
+    // which is a 16-bit multiply by 2^(15-shift) followed by SAR=15. Eight
+    // samples per loop beats the scalar load/shift/store, especially with the
+    // PSRAM source.
+    if ((((uintptr_t) s | (uintptr_t) d) & 15) == 0 && samples >= 8) {
+        size_t blocks = samples / 8;
+        const int16_t *ps = s;
+        int16_t *pd = d;
+        uint32_t sar_save;
+        if (shift == 0) {
+            __asm__ __volatile__(
+                "rsr.sar %[ss]\n\t"
+                "1:\n\t"
+                "ee.vld.128.ip q0, %[s], 16\n\t"
+                "ee.vst.128.ip q0, %[d], 16\n\t"
+                "addi %[n], %[n], -1\n\t"
+                "bnez %[n], 1b\n\t"
+                "wsr.sar %[ss]\n\t"
+                : [s] "+r"(ps), [d] "+r"(pd), [n] "+r"(blocks),
+                  [ss] "+r"(sar_save)
+                :
+                : "memory"
+            );
+        } else {
+            int16_t factor = (int16_t) (1u << (15 - shift));
+            const int16_t *pf = &factor;
+            uint32_t sar15 = 15;
+            __asm__ __volatile__(
+                "rsr.sar %[ss]\n\t"
+                "ee.vldbc.16 q2, %[f]\n\t"
+                "wsr.sar %[sar]\n\t"
+                "1:\n\t"
+                "ee.vld.128.ip q0, %[s], 16\n\t"
+                "ee.vmul.s16 q1, q0, q2\n\t"
+                "ee.vst.128.ip q1, %[d], 16\n\t"
+                "addi %[n], %[n], -1\n\t"
+                "bnez %[n], 1b\n\t"
+                "wsr.sar %[ss]\n\t"
+                : [s] "+r"(ps), [d] "+r"(pd), [n] "+r"(blocks),
+                  [ss] "+r"(sar_save), [sar] "+r"(sar15)
+                : [f] "r"(pf)
+                : "memory"
+            );
+        }
+        done = (samples / 8) * 8;
+    }
+#endif
+    for (size_t i = done; i < samples; i++) {
         d[i] = (int16_t) (s[i] >> shift);
     }
 }
@@ -115,10 +165,10 @@ static void ring_put(const uint8_t *src, size_t n) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     size_t space = ESP_AUDIO_RING_BYTES - s_used;
     if (n > space) {
-        size_t drop = n - space;
-        drop &= ~(size_t) 3;
-        s_dropped += drop;
-        n = space & ~(size_t) 3;
+        // Keep the write position 16-byte aligned even after a partial drop.
+        size_t accepted = space & ~(size_t) 15;
+        s_dropped += n - accepted;
+        n = accepted;
     }
     if (n != 0) {
         size_t first = ESP_AUDIO_RING_BYTES - s_head;
@@ -242,12 +292,17 @@ bool esp_audio_i2s_init(void) {
     gpio_set_level(ESP_AUDIO_PWR_PIN, 1);
     vTaskDelay(pdMS_TO_TICKS(10));   // let the amp settle before the clock starts
 
-    s_ring = (uint8_t *) heap_caps_malloc(ESP_AUDIO_RING_BYTES, MALLOC_CAP_SPIRAM);
-    if (s_ring == NULL) {
+    uint8_t *ring_raw = (uint8_t *) heap_caps_malloc(ESP_AUDIO_RING_BYTES + 16,
+                                                     MALLOC_CAP_SPIRAM);
+    if (ring_raw == NULL) {
         ESP_LOG("[audio] no PSRAM for the %u KB ring; staying silent\n",
                 (unsigned) (ESP_AUDIO_RING_BYTES / 1024));
         return false;
     }
+    // The SIMD copy path needs the ring 16-byte aligned. Block sizes and the
+    // ring length are multiples of 16, and ring_put() rounds a partial drop
+    // down to 16 bytes, so the write position stays aligned.
+    s_ring = (uint8_t *) (((uintptr_t) ring_raw + 15) & ~(uintptr_t) 15);
     s_lock = xSemaphoreCreateMutex();
     s_signal = xSemaphoreCreateBinary();
     if (s_lock == NULL || s_signal == NULL) {

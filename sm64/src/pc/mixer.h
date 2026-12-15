@@ -9,6 +9,93 @@
 #define NEW_AUDIO_UCODE
 #endif
 
+#ifdef NEW_AUDIO_UCODE
+#define MIXER_BUF_SIZE 2880
+#else
+#define MIXER_BUF_SIZE 2512
+#endif
+
+struct MixerRspa {
+    uint16_t in;
+    uint16_t out;
+    uint16_t nbytes;
+
+#ifdef NEW_AUDIO_UCODE
+    uint16_t vol[2];
+    uint16_t rate[2];
+    uint16_t vol_wet;
+    uint16_t rate_wet;
+#else
+    int16_t vol[2];
+
+    uint16_t dry_right;
+    uint16_t wet_left;
+    uint16_t wet_right;
+
+    int16_t target[2];
+    int32_t rate[2];
+
+    int16_t vol_dry;
+    int16_t vol_wet;
+#endif
+
+    ADPCM_STATE *adpcm_loop_state;
+
+    int16_t adpcm_table[8][2][8];
+
+#ifdef NEW_AUDIO_UCODE
+    uint16_t filter_count;
+    int16_t filter[8];
+#endif
+
+    union {
+        int16_t as_s16[MIXER_BUF_SIZE / sizeof(int16_t)];
+        uint8_t as_u8[MIXER_BUF_SIZE];
+    } __attribute__((aligned(16))) buf;
+};
+
+#if defined(__XTENSA__) && !defined(NEW_AUDIO_UCODE) && !defined(MIXER_IMPL)
+extern struct MixerRspa rspa;
+
+static inline void mixer_set_buffer(uint8_t flags, uint16_t in, uint16_t out,
+                                    uint16_t nbytes) {
+    if (flags & A_AUX) {
+        rspa.dry_right = in;
+        rspa.wet_left = out;
+        rspa.wet_right = nbytes;
+        return;
+    }
+    rspa.in = in;
+    rspa.out = out;
+    rspa.nbytes = nbytes;
+}
+
+static inline void mixer_set_volume(uint8_t flags, int16_t v, int16_t t, int16_t r) {
+    if (flags & A_AUX) {
+        rspa.vol_dry = v;
+        rspa.vol_wet = r;
+    } else if (flags & A_VOL) {
+        if (flags & A_LEFT) {
+            rspa.vol[0] = v;
+        } else {
+            rspa.vol[1] = v;
+        }
+    } else {
+        if (flags & A_LEFT) {
+            rspa.target[0] = v;
+            rspa.rate[0] = (int32_t)(((uint32_t)(uint16_t)t << 16) | (uint32_t)(uint16_t)r);
+        } else {
+            rspa.target[1] = v;
+            rspa.rate[1] = (int32_t)(((uint32_t)(uint16_t)t << 16) | (uint32_t)(uint16_t)r);
+        }
+    }
+}
+
+static inline void mixer_set_loop(ADPCM_STATE *adpcm_loop_state) {
+    rspa.adpcm_loop_state = adpcm_loop_state;
+}
+#endif
+
 #undef aSegment
 #undef aClearBuffer
 #undef aSetBuffer
@@ -76,14 +163,23 @@ void aUnknown25Impl(uint8_t f, uint16_t count, uint16_t out_addr, uint16_t in_ad
 #define aSegment(pkt, s, b) do { } while(0)
 #define aClearBuffer(pkt, d, c) aClearBufferImpl(d, c)
 #define aLoadADPCM(pkt, c, d) aLoadADPCMImpl(c, d)
-#define aSetBuffer(pkt, f, i, o, c) aSetBufferImpl(f, i, o, c)
 #define aDMEMMove(pkt, i, o, c) aDMEMMoveImpl(i, o, c)
+#if defined(__XTENSA__) && !defined(NEW_AUDIO_UCODE) && !defined(MIXER_IMPL)
+#define aSetBuffer(pkt, f, i, o, c) mixer_set_buffer(f, i, o, c)
+#define aSetLoop(pkt, a) mixer_set_loop(a)
+#else
+#define aSetBuffer(pkt, f, i, o, c) aSetBufferImpl(f, i, o, c)
 #define aSetLoop(pkt, a) aSetLoopImpl(a)
+#endif
 #define aADPCMdec(pkt, f, s) aADPCMdecImpl(f, s)
 #define aResample(pkt, f, p, s) aResampleImpl(f, p, s)
 
 #ifndef NEW_AUDIO_UCODE
+#if defined(__XTENSA__) && !defined(MIXER_IMPL)
+#define aSetVolume(pkt, f, v, t, r) mixer_set_volume(f, v, t, r)
+#else
 #define aSetVolume(pkt, f, v, t, r) aSetVolumeImpl(f, v, t, r)
+#endif
 #define aSetVolume32(pkt, f, v, tr) aSetVolume(pkt, f, v, (int16_t)((tr) >> 16), (int16_t)(tr))
 #define aLoadBuffer(pkt, s) aLoadBufferImpl(s)
 #define aSaveBuffer(pkt, s) aSaveBufferImpl(s)

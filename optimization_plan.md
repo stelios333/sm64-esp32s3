@@ -756,3 +756,45 @@ raster 29.125 ms, wall 64.032 ms (15.616 fps, 0 dropped audio)**. Against the
 draw-distance section numbers (which still had stats on): 320x240 engine
 -8.8 %, raster -11.8 %, fps +9.6 %; 160x2 engine -4.5 %, fps +4.7 %. Full
 table: `bench/RESULTS.md` 2026-12-15 (Raster follow-up).
+
+---
+
+# Status — audio synth PIE pass done (2026-12-15)
+
+The synthesiser was the remaining core-0 load: 15.13 ms/frame on 160x2 BOB
+with reverb off, including 6.34 ms in `aEnvMixerImpl`, 2.12 ms ADPCM, 2.02 ms
+resampling and 4.65 ms outside the mixer ops. The audio pass attacks the
+envelope mixer and the PSRAM/task overhead first; the final clean board
+measurement (`tdeck-soft-160x2-nosky`, `-DSM64_BOOT_LEVEL=LEVEL_BOB
+-DESP_FRAME_PROFILE`, 30 frames, reverb off, draw distance 6000):
+
+- **Synthesis 15.13 -> 7.97 ms/frame (-47.3 %).**
+- **Engine 63.55 -> 57.65 ms (-9.3 %), raster 29.13 -> 23.16 ms (-20.5 %),
+  wall 64.03 -> 58.11 ms, fps 15.62 -> 17.21.** The raster gain is contention:
+  core 0 spends less time in synthesis/PSRAM, so core 1 waits less.
+- Checksum `13a47a70` unchanged, **0 dropped audio**; free-run (`SM64_FREE_RUN`)
+  ran 510+ frames with avg synth 7.1-7.2 ms, `slow 0`, `dropped 0`.
+- 320x240 silent checksum `4e7549fe` unchanged (engine 93.445 ms / raster
+  56.215 ms, within noise of 93.886 / 56.336).
+
+What landed on the active US scalar-ucode path:
+
+- `clamp16` Xtensa `clamps`, `env_vol_step` `mulsh`/`mull`, rewritten dry
+  formula, PIE `qacc` 8-sample dry mix, and a whole-channel 8-lane PIE vector
+  envelope recurrence (`ee.vmul.u16`, `vzip`/`vunzip`, `vadds.s32`) with a
+  constant-saturation fast path. Host harness bit-exact against the scalar
+  baseline; temporary randomized board selftest `fails=0` (removed).
+- Inlined US mixer command setters in `mixer.h`; `mixer_copy16` PIE load/save;
+  PIE `vzip.16` interleave.
+- Direct sample DMA bypass in `load.c` (no redundant PSRAM->PSRAM slot copy).
+- 16-byte-aligned ring/synth buffers, PIE ring volume scaling (`ee.vmul.s16`),
+  and `SAMPLES_HIGH/LOW` rounded to a multiple of 4 samples.
+- Up to 20 notes/synthesis buffers in internal DRAM (`gInternalNotes` /
+  `gInternalNoteSynthBuffers`, heap fallback kept); unused Goddard
+  `sHilites`/`sGdDLArray` moved to `.psram_bss`; direct `note->frequency`
+  assignment in US playback.
+
+Rejected/unfinished: scalar ADPCM and resampler loop unrolling were slower
+(reverted). A PIE ADPCM decoder was not shipped while its 8-lane 32-bit
+accumulator could not be proven bit-equivalent to the scalar overflow path.
+Full table and method: `bench/RESULTS.md` 2026-12-15 (audio pass).
