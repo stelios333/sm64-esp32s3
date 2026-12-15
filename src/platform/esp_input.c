@@ -82,13 +82,29 @@ static i2c_master_dev_handle_t s_kb;
 static bool s_kb_present;
 
 // Current matrix, bit (col * KB_ROWS + row). The firmware's raw mode sends one
-// byte per column with one bit per row, so this is the layout it uses.
-static volatile uint32_t s_key_mask;
+// byte per column with one bit per row: 5 * 7 = 35 bits, so the mask is split
+// into two 32-bit words (32-bit CPU; no 64-bit atomics needed). Bits 0..31 are
+// in _lo, bits 32..34 in _hi.
+static volatile uint32_t s_key_mask_lo;
+static volatile uint32_t s_key_mask_hi;
 
-// Every key seen down since the last esp_input_read(). One word, so the
-// handover between the input task and the frame loop needs no lock: the worst
-// case is a key arriving one frame late, never a torn value.
-static volatile uint32_t s_accum_mask;
+// Every key seen down since the last esp_input_read(). Split like the live
+// mask, so the handover between the input task and the frame loop needs no
+// lock: the worst case is a key arriving one frame late, never a torn value.
+static volatile uint32_t s_accum_mask_lo;
+static volatile uint32_t s_accum_mask_hi;
+
+// Test one matrix bit in the split mask. Returns false for an unmapped key
+// (bit < 0).
+static inline bool key_bit_is_set(uint32_t lo, uint32_t hi, int8_t bit) {
+    if (bit < 0) {
+        return false;
+    }
+    if (bit < 32) {
+        return (lo & (1u << bit)) != 0;
+    }
+    return (hi & (1u << (bit - 32))) != 0;
+}
 
 // --- trackball --------------------------------------------------------------
 
@@ -282,9 +298,9 @@ struct key_binding {
 };
 
 static const struct key_binding s_bindings[] = {
-    {"space", ESP_INPUT_A, 0, 0, "A jump"},
-    {"x", ESP_INPUT_B, 0, 0, "B punch/grab"},
-    {"z", ESP_INPUT_Z, 0, 0, "Z crouch/pound"},
+    {"l", ESP_INPUT_A, 0, 0, "A jump"},
+    {"j", ESP_INPUT_B, 0, 0, "B punch/grab"},
+    {"k", ESP_INPUT_Z, 0, 0, "Z crouch/pound"},
     {"enter", ESP_INPUT_START, 0, 0, "Start"},
     {"q", ESP_INPUT_L, 0, 0, "L camera centre"},
     {"e", ESP_INPUT_R, 0, 0, "R"},
@@ -316,7 +332,8 @@ static const struct key_action s_actions[] = {
 
 #define N_ACTIONS (sizeof(s_actions) / sizeof(s_actions[0]))
 static int8_t s_action_bit[N_ACTIONS] = {-1, -1};
-static uint32_t s_action_prev;
+static uint32_t s_action_prev_lo;
+static uint32_t s_action_prev_hi;
 #endif
 
 // --- main task --------------------------------------------------------------
@@ -373,15 +390,27 @@ static void input_task(void *arg) {
             }
 #endif
             if (err == ESP_OK) {
-                uint32_t mask = 0;
+                uint32_t mask_lo = 0;
+                uint32_t mask_hi = 0;
                 for (int c = 0; c < KB_COLS; c++) {
-                    mask |= (uint32_t) raw[c] << (c * KB_ROWS);
+                    const uint32_t col = raw[c];
+                    const int shift = c * KB_ROWS;
+                    if (shift < 32) {
+                        mask_lo |= col << shift;
+                        if (shift + KB_ROWS > 32) {
+                            mask_hi |= col >> (32 - shift);
+                        }
+                    } else {
+                        mask_hi |= col << (shift - 32);
+                    }
                 }
-                s_key_mask = mask;
+                __atomic_store_n(&s_key_mask_lo, mask_lo, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&s_key_mask_hi, mask_hi, __ATOMIC_SEQ_CST);
                 // OR with an atomic read-modify-write: the frame loop clears
                 // this word at an arbitrary moment, and a plain |= would drop
                 // the key that arrived between its read and its store.
-                __atomic_fetch_or(&s_accum_mask, mask, __ATOMIC_SEQ_CST);
+                __atomic_fetch_or(&s_accum_mask_lo, mask_lo, __ATOMIC_SEQ_CST);
+                __atomic_fetch_or(&s_accum_mask_hi, mask_hi, __ATOMIC_SEQ_CST);
             }
         }
         trackball_drain();
@@ -475,14 +504,25 @@ bool esp_input_keyboard_present(void) {
 }
 
 #ifdef ESP_INPUT_SELFTEST
+static void selftest_add_bit(uint32_t *lo, uint32_t *hi, int8_t bit) {
+    if (bit < 0) {
+        return;
+    }
+    if (bit < 32) {
+        *lo |= 1u << bit;
+    } else {
+        *hi |= 1u << (bit - 32);
+    }
+}
+
 // Decode one matrix word and print it. Uses the same s_bindings table the
 // frame path uses, so a wrong keymap shows up here rather than in-game.
-static void selftest_bit(const char *label, uint32_t keys) {
+static void selftest_bit(const char *label, uint32_t keys_lo, uint32_t keys_hi) {
     uint16_t b = 0;
     int8_t sx = 0;
     int8_t sy = 0;
     for (size_t i = 0; i < N_BINDINGS; i++) {
-        if (s_binding_bit[i] < 0 || (keys & (1u << s_binding_bit[i])) == 0) {
+        if (!key_bit_is_set(keys_lo, keys_hi, s_binding_bit[i])) {
             continue;
         }
         b |= s_bindings[i].button;
@@ -493,24 +533,37 @@ static void selftest_bit(const char *label, uint32_t keys) {
             sy = s_bindings[i].axis_y;
         }
     }
-    ESP_LOG("[input] selftest %-12s keys=%08x btn=%04x stick=%d,%d\n", label,
-            (unsigned) keys, (unsigned) b, (int) sx, (int) sy);
+    ESP_LOG("[input] selftest %-12s keys=%x%08x btn=%04x stick=%d,%d\n", label,
+            (unsigned) keys_hi, (unsigned) keys_lo, (unsigned) b, (int) sx, (int) sy);
 }
 
 void esp_input_selftest(void) {
     ESP_LOG("[input] selftest: expect A=8000 B=4000 Z=2000 START=1000 L=20 R=10\n");
     for (size_t i = 0; i < N_BINDINGS; i++) {
         if (s_binding_bit[i] >= 0) {
-            selftest_bit(s_bindings[i].key, 1u << s_binding_bit[i]);
+            uint32_t lo = 0;
+            uint32_t hi = 0;
+            selftest_add_bit(&lo, &hi, s_binding_bit[i]);
+            selftest_bit(s_bindings[i].key, lo, hi);
         }
     }
-    selftest_bit("space+x", (1u << s_binding_bit[0]) | (1u << s_binding_bit[1]));
-    selftest_bit("w+d", (1u << s_binding_bit[8]) | (1u << s_binding_bit[6]));
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    selftest_add_bit(&lo, &hi, s_binding_bit[0]);
+    selftest_add_bit(&lo, &hi, s_binding_bit[1]);
+    selftest_bit("l+j", lo, hi);
+    lo = 0;
+    hi = 0;
+    selftest_add_bit(&lo, &hi, s_binding_bit[8]);
+    selftest_add_bit(&lo, &hi, s_binding_bit[6]);
+    selftest_bit("w+d", lo, hi);
 }
 #endif
 
-uint32_t esp_input_key_mask(void) {
-    return s_key_mask;
+uint64_t esp_input_key_mask(void) {
+    const uint32_t lo = __atomic_load_n(&s_key_mask_lo, __ATOMIC_SEQ_CST);
+    const uint32_t hi = __atomic_load_n(&s_key_mask_hi, __ATOMIC_SEQ_CST);
+    return ((uint64_t) hi << 32) | lo;
 }
 
 void esp_input_read(uint16_t *buttons, int8_t *stick_x, int8_t *stick_y) {
@@ -522,19 +575,24 @@ void esp_input_read(uint16_t *buttons, int8_t *stick_x, int8_t *stick_y) {
     // re-adds it on each poll, so if the game runs faster than the 20 ms poll
     // the frame between "accumulator cleared" and "next poll" sees the key up.
     // That is a release+press to the engine, and a held jump key bounces.
-    // OR in the live matrix (one aligned 32-bit load) so a held key is always
+    // OR in the live matrix (two aligned 32-bit loads) so a held key is always
     // down; the accumulator then only supplies taps shorter than a poll.
-    const uint32_t held = __atomic_load_n(&s_key_mask, __ATOMIC_SEQ_CST);
-    const uint32_t keys =
-        __atomic_exchange_n(&s_accum_mask, 0, __ATOMIC_SEQ_CST) | held;
+    const uint32_t held_lo = __atomic_load_n(&s_key_mask_lo, __ATOMIC_SEQ_CST);
+    const uint32_t held_hi = __atomic_load_n(&s_key_mask_hi, __ATOMIC_SEQ_CST);
+    const uint32_t keys_lo =
+        __atomic_exchange_n(&s_accum_mask_lo, 0, __ATOMIC_SEQ_CST) | held_lo;
+    const uint32_t keys_hi =
+        __atomic_exchange_n(&s_accum_mask_hi, 0, __ATOMIC_SEQ_CST) | held_hi;
 
 #ifdef ESP_AUDIO
     // A press edge is one step. keys is the accumulated mask since the last
     // frame, so a tap that started and ended between polls is still seen once.
-    const uint32_t presses = keys & ~s_action_prev;
-    s_action_prev = keys;
+    const uint32_t presses_lo = keys_lo & ~s_action_prev_lo;
+    const uint32_t presses_hi = keys_hi & ~s_action_prev_hi;
+    s_action_prev_lo = keys_lo;
+    s_action_prev_hi = keys_hi;
     for (size_t i = 0; i < N_ACTIONS; i++) {
-        if (s_action_bit[i] >= 0 && (presses & (1u << s_action_bit[i])) != 0) {
+        if (key_bit_is_set(presses_lo, presses_hi, s_action_bit[i])) {
             s_actions[i].action();
         }
     }
@@ -544,7 +602,7 @@ void esp_input_read(uint16_t *buttons, int8_t *stick_x, int8_t *stick_y) {
     int8_t sx = 0;
     int8_t sy = 0;
     for (size_t i = 0; i < N_BINDINGS; i++) {
-        if (s_binding_bit[i] < 0 || (keys & (1u << s_binding_bit[i])) == 0) {
+        if (!key_bit_is_set(keys_lo, keys_hi, s_binding_bit[i])) {
             continue;
         }
         b |= s_bindings[i].button;
@@ -584,8 +642,8 @@ void esp_input_read(uint16_t *buttons, int8_t *stick_x, int8_t *stick_y) {
         static uint16_t s_last_b;
         static int8_t s_last_x, s_last_y;
         if (b != s_last_b || sx != s_last_x || sy != s_last_y) {
-            ESP_LOG("[inp] keys=%08x btn=%04x stick=%d,%d\n", (unsigned) keys,
-                    (unsigned) b, (int) sx, (int) sy);
+            ESP_LOG("[inp] keys=%x%08x btn=%04x stick=%d,%d\n", (unsigned) keys_hi,
+                    (unsigned) keys_lo, (unsigned) b, (int) sx, (int) sy);
             s_last_b = b;
             s_last_x = sx;
             s_last_y = sy;

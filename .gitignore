@@ -13,3 +13,7 @@ __pycache__/
 
 # Local serial captures and frame dumps (see 08-testing-and-debug.md)
 *.log
+
+# Generated from sm64/baserom.us.z64 by tools/gen_assets.sh. Contains
+# ROM-derived game assets; never commit it.
+/gen/

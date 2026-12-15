@@ -417,8 +417,8 @@ runs the real `s_bindings[]` table over a synthetic matrix and prints one line
 per binding:
 
 ```
-[input] selftest space        keys=00000020 btn=8000 stick=0,0
-[input] selftest w+d          keys=00000202 btn=0000 stick=127,127
+[input] selftest l            keys=020000000 btn=8000 stick=0,0
+[input] selftest w+d          keys=000000202 btn=0000 stick=127,127
 ```
 
 If the boot mapping prints `(KEY NOT FOUND - THIS BINDING IS DEAD)` for a key,
@@ -431,17 +431,17 @@ the UART while pressing keys. Every change prints the raw matrix word, the
 decoded buttons and the stick:
 
 ```
-[inp] keys=00000800 btn=4000 stick=0,0
-[inp] keys=00008108 btn=0000 stick=-128,-128
+[inp] keys=008000000 btn=4000 stick=0,0
+[inp] keys=000000202 btn=0000 stick=127,127
 ```
 
-`keys=` is the 5×7 matrix (bit `col * 7 + row`), so a key that appears here but
-not in `btn` is a keymap bug, and a key that never appears here is an I2C or
-firmware-mode bug. The same switch prints the average I²C read time (expect
-~380 µs at 400 kHz).
+`keys=` is the 5×7 matrix (bit `col * 7 + row`, printed as 9 hex digits since
+it needs 35 bits), so a key that appears here but not in `btn` is a keymap bug,
+and a key that never appears here is an I2C or firmware-mode bug. The same
+switch prints the average I²C read time (expect ~380 µs at 400 kHz).
 
 **3. Does the game act on it?** Watch the screen. The attract mode ends when
-Start is pressed; in-game, Space should jump. If the decode is right but the
+Start is pressed; in-game, L (`l`) should jump. If the decode is right but the
 game ignores it, the suspect is `gControllerBits` — if `osContInit()` never set
 it, `read_controller_inputs()` skips the pad and `run_demo_inputs()` keeps
 overriding it.
@@ -797,12 +797,14 @@ says which cap is compiled in (default 10, D18); the free-run report adds
 To reproduce the old crash deliberately, build with
 `-DSM64_FREE_RUN -DESP_AUDIO_MAX_NOTES=16` on the title screen.
 
-**The sound data is generated, and its bit width matters.** The blobs in
-`gen/sound/` were produced by the host build with `--bitwidth 64`. `ALSeqData`
-embeds a pointer, so a 32-bit target must use `--bitwidth 32`; with 64-bit data
-the loader reads the header with the wrong stride and faults in
-`patch_audio_bank()` (`EXCVADDR` is a garbage offset, not the blob address).
-Regenerate just the sound files:
+**The sound data is generated, and its bit width matters.** `tools/gen_assets.sh`
+pre-seeds `gen/endian-and-bitwidth` with `--endian little --bitwidth 32` and
+keeps it there so the device build can verify the blobs are 32-bit, even when
+generation runs on a 64-bit host. `ALSeqData` embeds a pointer, so a 32-bit
+target must use `--bitwidth 32`; with 64-bit data the loader reads the header
+with the wrong stride and faults in `patch_audio_bank()` (`EXCVADDR` is a garbage
+offset, not the blob address). If you regenerate the sound by hand, use
+`--endian little --bitwidth 32`:
 
 ```
 cd sm64
@@ -877,7 +879,7 @@ use them as anchors:
 - Dialog box renders with correct font and the "Press B to read sign" prompt.
 - The game reaches Bob-omb Battlefield and Mario stands on the ground.
 - Title screen: pressing **Start** (`Enter`) ends the attract demo and starts
-  a new file; in-game, **Space** jumps and **WASD** walks. If the screen moves
+  a new file; in-game, **`L`** jumps and **`WASD`** walks. If the screen moves
   but Mario does not, input is not reaching `OSContPad` (§5.aa).
 
 If any of those fail, the bug is upstream of the rasteriser (game logic, assets,
@@ -990,11 +992,12 @@ watchdog returns, check the core dump: `audio_synth` blocked at
 `esp_pc_main.c` (the kick semaphore) with notes <=10 and `slow 0` means the
 mixer is not the problem, even if the WDT line names `audio_out`.
 
-**Held keys.** If holding space makes Mario jump repeatedly, the frame is
+**Held keys.** If holding `l` makes Mario jump repeatedly, the frame is
 shorter than the 20 ms input poll and the accumulator-only path is back. The
-frame's key word must be `accumulator | s_key_mask` (the live matrix); the
-accumulator is only for taps. D20. Holding a key should produce exactly one
-`buttonPressed` edge.
+frame's key state must be `accumulator | live matrix` (both the live and
+accumulator masks are split into low/high 32-bit words because the 5×7 matrix
+is 35 bits); the accumulator is only for taps. D20. Holding a key should
+produce exactly one `buttonPressed` edge.
 
 
 ---

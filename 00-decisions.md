@@ -547,11 +547,11 @@ was shorter than the 20 ms input poll. The accumulator was cleared by one
 frame's read and not re-filled until the next poll, so the following frame saw
 the key up and the one after that saw it down again.
 
-- The live matrix is one aligned 32-bit load and is already the level state the
-  engine wants; the accumulator still catches a tap that is gone before the
-  next poll.
-- The volume-key edge detection uses the same ORed word, so a held key still
-  steps volume once (`s_action_prev` remembers it).
+- The live matrix is two aligned 32-bit loads (the 5×7 matrix is 35 bits) and
+  is already the level state the engine wants; the accumulator still catches a
+  tap that is gone before the next poll.
+- The volume-key edge detection uses the same ORed words, so a held key still
+  steps volume once (`s_action_prev_lo/hi` remember it).
 - **Rejected:** polling faster (more I2C bus time on core 0 for the same
   level information), and latching the last state in the engine (an engine
   change, and it loses short taps).

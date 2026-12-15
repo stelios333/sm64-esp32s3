@@ -46,8 +46,9 @@ bool esp_input_init(void);
 void esp_input_read(uint16_t *buttons, int8_t *stick_x, int8_t *stick_y);
 
 // Bitmask of keyboard keys currently down, 5 bytes of columns x 7 rows of
-// bits. Exposed for the boot log and for a future config screen.
-uint32_t esp_input_key_mask(void);
+// bits (35 bits, returned in the low bits of the uint64_t). Exposed for the
+// boot log and for a future config screen.
+uint64_t esp_input_key_mask(void);
 
 // Sets ESP_INPUT_TRACE to log key/button changes, and ESP_INPUT_SELFTEST to
 // print every binding decoded at boot. Both are debugging aids for the keymap,

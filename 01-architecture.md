@@ -265,5 +265,7 @@ plus a `PLATFORM_CFLAGS`/`PLATFORM_LDFLAGS` pair, which is the hook to use.
 
 Watch out for the asset pipeline: `extract_assets.py` needs the base ROM and
 runs at build time, and the generated `.inc.c` files are enormous. Run it
-**once**, commit the generated assets to a separate `assets` partition image
-(see `05-memory-and-flash.md`), and never regenerate during the device build.
+**once**, keep the generated assets out of the source tree (they are ignored
+and recreated with `tools/gen_assets.sh` from the user-provided ROM), build the
+separate `assets` partition image from them (see `05-memory-and-flash.md`), and
+never regenerate during the device build.

@@ -12,6 +12,7 @@ collide.
 """
 
 import os
+import subprocess
 import sys
 from collections import defaultdict
 
@@ -25,12 +26,20 @@ import sm64_sources  # noqa: E402
 SM64_DIR = os.path.join(project_dir, "sm64")
 GEN_DIR = os.path.join(project_dir, "gen")
 
-if not os.path.isdir(GEN_DIR):
-    sys.stderr.write(
-        "\n*** gen/ is missing. Run tools/gen_assets.sh first (needs "
-        "sm64/baserom.us.z64). ***\n\n"
+if not os.path.isfile(os.path.join(GEN_DIR, "assets", "mario_anim_data.c")):
+    baserom = os.path.join(SM64_DIR, "baserom.us.z64")
+    if not os.path.isfile(baserom):
+        sys.stderr.write(
+            "\n*** gen/ is missing and sm64/baserom.us.z64 was not found. "
+            "Put the US game ROM at sm64/baserom.us.z64 so the build can "
+            "extract assets (tools/gen_assets.sh). ***\n\n"
+        )
+        env.Exit(1)
+    print("gen/ is missing; generating assets from sm64/baserom.us.z64...")
+    subprocess.check_call(
+        ["sh", os.path.join(project_dir, "tools", "gen_assets.sh")],
+        cwd=project_dir,
     )
-    env.Exit(1)
 
 src_files, gen_files = sm64_sources.collect(
     SM64_DIR, GEN_DIR, softrast=env.GetProjectOption("custom_softrast", "0") == "1"
