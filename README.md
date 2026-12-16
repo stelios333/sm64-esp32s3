@@ -40,7 +40,7 @@ PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN" \
 ```
 
 Other environments in `platformio.ini` are measurement/development builds and
-stop after 30 frames. Build without `-t upload` first if you only want to
+stop after 120 frames. Build without `-t upload` first if you only want to
 compile.
 
 ## Controls
@@ -63,19 +63,20 @@ Progress is stored automatically in NVS and survives resets and normal
 firmware uploads. On a blank device, save file A is pre-seeded as a new file
 so the game skips the intro cutscene and goes to the title screen.
 
-Back up or restore the save partition:
+Back up or restore the standard 512-byte SM64 save file (`.eep`):
 
 ```sh
-# Backup
-esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
-  read_flash 0x9000 0x4000 sm64-nvs-backup.bin
+# Save the board's current save to a standard 512-byte file
+python3 tools/sm64_save.py backup sm64-save.eep
 
-# Restore
-esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
-  write_flash 0x9000 sm64-nvs-backup.bin
+# Restore a standard 512-byte save file to the board
+python3 tools/sm64_save.py restore sm64-save.eep
 ```
 
-A full chip erase or the `-DESP_SAVE_WIPE` debug build erases saves.
+Both use `/dev/ttyACM0` by default; pass `--port /dev/ttyUSB0` to change it.
+The tool extracts/rebuilds the save from the `nvs` partition's `sm64/eeprom`
+blob, so normal firmware uploads don't affect saves. A full chip erase or the
+`-DESP_SAVE_WIPE` debug build erases saves.
 
 ## Documentation
 
