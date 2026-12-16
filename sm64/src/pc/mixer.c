@@ -2,6 +2,12 @@
 #include <stdint.h>
 #include <string.h>
 #include <ultra64.h>
+#if defined(__XTENSA__)
+#include "esp_attr.h"
+#define AUDIO_IRAM IRAM_ATTR
+#else
+#define AUDIO_IRAM
+#endif
 
 #define MIXER_IMPL
 #include "mixer.h"
@@ -102,6 +108,33 @@ static inline int32_t clamp32(int64_t v) {
     return (int32_t)v;
 }
 
+// Initialize the eight 32-bit volume lanes for one envelope channel. The loop
+// is left rolled: the unrolled version produces kilobytes of branchy code and
+// costs more in instruction-cache misses than the loop itself.
+#if defined(__GNUC__) && !defined(__clang__)
+static __attribute__((noinline, optimize("no-unroll-loops")))
+#endif
+AUDIO_IRAM void env_init_vols(int16_t base_vol, int32_t step, int32_t out[8]) {
+    int32_t base = (int32_t)((uint32_t)(uint16_t)base_vol << 16);
+    uint32_t lo = (uint32_t)base + (uint32_t)step;
+    int32_t hi = (int32_t)(((int64_t)base + (int64_t)step) >> 32);
+    int i;
+    for (i = 0; i < 8; i++) {
+        int32_t v;
+        if (hi == 0) {
+            v = ((int32_t)lo < 0) ? 0x7fffffff : (int32_t)lo;
+        } else if (hi == -1) {
+            v = ((int32_t)lo >= 0) ? (int32_t)0x80000000u : (int32_t)lo;
+        } else {
+            v = (hi > 0) ? 0x7fffffff : (int32_t)0x80000000u;
+        }
+        out[i] = v;
+        uint32_t next = lo + (uint32_t)step;
+        hi += (step >> 31) + (int32_t)(next < lo);
+        lo = next;
+    }
+}
+
 // Sign-extend the low four bits of x (Xtensa SEXT immediate 3). Used by the
 // ADPCM nibble unpacker; the C fallback is equivalent.
 static inline int32_t sext4(uint32_t x) {
@@ -186,8 +219,62 @@ void aSaveBufferImpl(int16_t *dest_addr) {
 }
 #endif
 
+#if defined(__XTENSA__) && !defined(NEW_AUDIO_UCODE)
+#define ADPCM_EXPANDED_TABLES 8
+#define ADPCM_EXPANDED_VECS 10
+// Per predictor table: vector 0 is tbl[0], vector 1 is tbl[1], and vectors
+// 2..9 are the eight output coefficient rows for the triangular prediction.
+// Kept expanded so the PIE decoder can feed each row straight to vsmulas.
+static int16_t adpcm_expanded[ADPCM_EXPANDED_TABLES][ADPCM_EXPANDED_VECS][8]
+    __attribute__((aligned(16)));
+static uint32_t adpcm_expanded_valid;
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((noinline,
+               optimize("no-tree-loop-distribute-patterns,no-unroll-loops")))
+#else
+static
+#endif
+AUDIO_IRAM void adpcm_expand_table(int t) {
+    const int16_t *src = (const int16_t *) rspa.adpcm_table[t];
+    int16_t *dst = (int16_t *) adpcm_expanded[t];
+    int16_t s[16] __attribute__((aligned(16)));
+    int i;
+    for (i = 0; i < 16; i++) {
+        dst[i] = src[i];
+    }
+    for (i = 0; i < 7; i++) {
+        s[i] = 0;
+    }
+    s[7] = 1 << 11;
+    for (i = 0; i < 7; i++) {
+        s[8 + i] = src[8 + i];
+    }
+    s[15] = 0;
+    const uint8_t *sp = (const uint8_t *) s + 14;
+    const uint8_t *snext = (const uint8_t *) s + 16;
+    uint8_t *dp = (uint8_t *) (dst + 16);
+    int n = 8;
+    int32_t ad = -2;
+    __asm__ __volatile__(
+        "1:\n\t"
+        "ee.ld.128.usar.xp q0, %[sp], %[ad]\n\t"
+        "ee.vld.128.ip q1, %[sn], 0\n\t"
+        "ee.src.q q2, q0, q1\n\t"
+        "ee.vst.128.ip q2, %[dp], 16\n\t"
+        "addi %[n], %[n], -1\n\t"
+        "bnez %[n], 1b\n\t"
+        : [sp] "+r"(sp), [sn] "+r"(snext), [dp] "+r"(dp),
+          [n] "+r"(n), [ad] "+r"(ad)
+        :
+        : "memory");
+}
+#endif
+
 void aLoadADPCMImpl(int num_entries_times_16, const int16_t *book_source_addr) {
     memcpy(rspa.adpcm_table, book_source_addr, num_entries_times_16);
+#if defined(__XTENSA__) && !defined(NEW_AUDIO_UCODE)
+    adpcm_expanded_valid = 0;
+#endif
 }
 
 void aSetBufferImpl(uint8_t flags, uint16_t in, uint16_t out, uint16_t nbytes) {
@@ -328,7 +415,146 @@ void aSetLoopImpl(ADPCM_STATE *adpcm_loop_state) {
     rspa.adpcm_loop_state = adpcm_loop_state;
 }
 
-void aADPCMdecImpl(uint8_t flags, ADPCM_STATE state) {
+#if defined(__XTENSA__) && !HAS_SSE41 && !HAS_NEON
+static const int16_t adpcm_sat_pair[2] = {0x7fff, (int16_t) 0x8000};
+
+static inline void adpcm_decode_block_scalar(uint8_t **pin, int16_t **pout,
+                                             int16_t (*tbl)[8], int shift) {
+    uint8_t *in = *pin;
+    int16_t *out = *pout;
+    for (int i = 0; i < 2; i++) {
+        int16_t ins[8];
+        int16_t prev1 = out[-1];
+        int16_t prev2 = out[-2];
+        int j, k;
+        for (j = 0; j < 4; j++) {
+            ins[j * 2] = (int16_t)(sext4((uint32_t)*in >> 4) << shift);
+            ins[j * 2 + 1] = (int16_t)(sext4((uint32_t)*in & 0xf) << shift);
+            in++;
+        }
+        for (j = 0; j < 8; j++) {
+            int32_t acc = tbl[0][j] * prev2 + tbl[1][j] * prev1 + (ins[j] << 11);
+            for (k = 0; k < j; k++) {
+                acc += tbl[1][((j - k) - 1)] * ins[k];
+            }
+            acc >>= 11;
+            *out++ = clamp16(acc);
+        }
+    }
+    *pin = in;
+    *pout = out;
+}
+
+#define ADPCM_VEC_ROW(k)                \
+    "ee.vld.128.ip q6, %[cptr], 16\n\t" \
+    "ee.vsmulas.s16.qacc q6, q0, " #k "\n\t"
+
+#define ADPCM_UNPACK_WORD(off, lane)                \
+    "l8ui %[b], %[inp], " #off "\n\t"               \
+    "slli %[h], %[b], 24\n\t"                       \
+    "srai %[h], %[h], 28\n\t"                       \
+    "slli %[l], %[b], 28\n\t"                       \
+    "srai %[l], %[l], 28\n\t"                       \
+    "sll %[h], %[h]\n\t"                            \
+    "sll %[l], %[l]\n\t"                            \
+    "extui %[h], %[h], 0, 16\n\t"                   \
+    "slli %[l], %[l], 16\n\t"                       \
+    "or %[h], %[h], %[l]\n\t"                       \
+    "ee.movi.32.q q0, %[h], " #lane "\n\t"
+
+// Unpacks 8 ADPCM bytes and decodes 16 samples (two 8-sample halves) on the
+// PIE unit. Returns non-zero if any output saturated to +32767/-32768; the
+// caller then re-runs the scalar path for this block, which preserves the
+// exact 32-bit wrap behaviour in the rare overflow cases.
+static inline uint32_t adpcm_decode_block_vec_full(const int16_t *coef,
+                                                   const uint8_t *data,
+                                                   int shift, int16_t *out) {
+    const int16_t *cptr = coef;
+    const uint8_t *inp = data;
+    int16_t *pout = out;
+    const int16_t *pmax = &adpcm_sat_pair[0];
+    const int16_t *pmin = &adpcm_sat_pair[1];
+    int32_t sh = shift;
+    uint32_t sat;
+    uint32_t b, h, l, sarsave;
+    __asm__ __volatile__(
+        "rsr.sar %[sarsave]\n\t"
+        "ssl %[sh]\n\t"
+        "movi %[sh], 11\n\t"
+        "ee.vldbc.16 q3, %[pmax]\n\t"
+        "ee.vldbc.16 q4, %[pmin]\n\t"
+        "ee.zero.q q5\n\t"
+        "addi %[l], %[pout], -16\n\t"
+        "ee.vld.128.ip q1, %[l], 16\n\t"
+        ADPCM_UNPACK_WORD(0, 0)
+        ADPCM_UNPACK_WORD(1, 1)
+        ADPCM_UNPACK_WORD(2, 2)
+        ADPCM_UNPACK_WORD(3, 3)
+        "ee.zero.qacc\n\t"
+        "ee.vld.128.ip q6, %[cptr], 16\n\t"
+        "ee.vsmulas.s16.qacc q6, q1, 6\n\t"
+        "ee.vld.128.ip q6, %[cptr], 16\n\t"
+        "ee.vsmulas.s16.qacc q6, q1, 7\n\t"
+        ADPCM_VEC_ROW(0)
+        ADPCM_VEC_ROW(1)
+        ADPCM_VEC_ROW(2)
+        ADPCM_VEC_ROW(3)
+        ADPCM_VEC_ROW(4)
+        ADPCM_VEC_ROW(5)
+        ADPCM_VEC_ROW(6)
+        ADPCM_VEC_ROW(7)
+        "ee.srcmb.s16.qacc q2, %[sh], 0\n\t"
+        "ee.vst.128.ip q2, %[pout], 16\n\t"
+        "mv.qr q1, q2\n\t"
+        "ee.vcmp.eq.s16 q7, q2, q3\n\t"
+        "ee.vcmp.eq.s16 q6, q2, q4\n\t"
+        "ee.orq q7, q7, q6\n\t"
+        "ee.orq q5, q5, q7\n\t"
+        ADPCM_UNPACK_WORD(4, 0)
+        ADPCM_UNPACK_WORD(5, 1)
+        ADPCM_UNPACK_WORD(6, 2)
+        ADPCM_UNPACK_WORD(7, 3)
+        "ee.zero.qacc\n\t"
+        "addi %[cptr], %[cptr], -160\n\t"
+        "ee.vld.128.ip q6, %[cptr], 16\n\t"
+        "ee.vsmulas.s16.qacc q6, q1, 6\n\t"
+        "ee.vld.128.ip q6, %[cptr], 16\n\t"
+        "ee.vsmulas.s16.qacc q6, q1, 7\n\t"
+        ADPCM_VEC_ROW(0)
+        ADPCM_VEC_ROW(1)
+        ADPCM_VEC_ROW(2)
+        ADPCM_VEC_ROW(3)
+        ADPCM_VEC_ROW(4)
+        ADPCM_VEC_ROW(5)
+        ADPCM_VEC_ROW(6)
+        ADPCM_VEC_ROW(7)
+        "ee.srcmb.s16.qacc q2, %[sh], 0\n\t"
+        "ee.vst.128.ip q2, %[pout], 16\n\t"
+        "ee.vcmp.eq.s16 q7, q2, q3\n\t"
+        "ee.vcmp.eq.s16 q6, q2, q4\n\t"
+        "ee.orq q7, q7, q6\n\t"
+        "ee.orq q5, q5, q7\n\t"
+        "ee.movi.32.a q5, %[sat], 0\n\t"
+        "ee.movi.32.a q5, %[b], 1\n\t"
+        "ee.movi.32.a q5, %[h], 2\n\t"
+        "ee.movi.32.a q5, %[l], 3\n\t"
+        "or %[sat], %[sat], %[b]\n\t"
+        "or %[h], %[h], %[l]\n\t"
+        "or %[sat], %[sat], %[h]\n\t"
+        "wsr.sar %[sarsave]\n\t"
+        : [cptr] "+r"(cptr), [inp] "+r"(inp), [pout] "+r"(pout),
+          [pmax] "+r"(pmax), [pmin] "+r"(pmin), [sh] "+r"(sh), [sat] "=&r"(sat),
+          [b] "=&r"(b), [h] "=&r"(h), [l] "=&r"(l),
+          [sarsave] "=&r"(sarsave)
+        :
+        : "memory");
+    __asm__ __volatile__("" : : "r"(b), "r"(h), "r"(l), "r"(sarsave));
+    return sat;
+}
+#endif
+
+
+AUDIO_IRAM void aADPCMdecImpl(uint8_t flags, ADPCM_STATE state) {
 #if HAS_SSE41
     const __m128i tblrev = _mm_setr_epi8(12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, -1, -1);
     const __m128i pos0 = _mm_set_epi8(3, -1, 3, -1, 2, -1, 2, -1, 1, -1, 1, -1, 0, -1, 0, -1);
@@ -352,11 +578,41 @@ void aADPCMdecImpl(uint8_t flags, ADPCM_STATE state) {
     if (flags & A_INIT) {
         memset(out, 0, 16 * sizeof(int16_t));
     } else if (flags & A_LOOP) {
-        memcpy(out, rspa.adpcm_loop_state, 16 * sizeof(int16_t));
+        mixer_copy16(out, rspa.adpcm_loop_state, 16 * sizeof(int16_t));
     } else {
-        memcpy(out, state, 16 * sizeof(int16_t));
+        mixer_copy16(out, state, 16 * sizeof(int16_t));
     }
     out += 16;
+#if defined(__XTENSA__) && !HAS_SSE41 && !HAS_NEON
+    if (((uintptr_t)out & 15) == 0) {
+        while (nbytes > 0) {
+            int shift = *in >> 4;
+            int table_index = *in++ & 0xf;
+            uint8_t *in_block = in;
+            int16_t *out_block = out;
+            in += 8;
+            uint32_t bit = 1u << table_index;
+            if ((adpcm_expanded_valid & bit) == 0) {
+                adpcm_expand_table(table_index);
+                adpcm_expanded_valid |= bit;
+            }
+            uint32_t sat = adpcm_decode_block_vec_full(adpcm_expanded[table_index][0],
+                                                       in_block, shift, out);
+            out += 16;
+            if (__builtin_expect(sat != 0, 0)) {
+                uint8_t *fin = in_block;
+                int16_t *fout = out_block;
+                adpcm_decode_block_scalar(&fin, &fout,
+                                          rspa.adpcm_table[table_index], shift);
+                in = fin;
+                out = fout;
+            }
+            nbytes -= 16 * sizeof(int16_t);
+        }
+        mixer_copy16(state, out - 16, 16 * sizeof(int16_t));
+        return;
+    }
+#endif
 #if HAS_SSE41
     __m128i prev_interleaved = _mm_set1_epi32((uint16_t)out[-2] | ((uint16_t)out[-1] << 16));
     //__m128i prev_interleaved = _mm_shuffle_epi32(_mm_loadu_si32(out - 2), 0); // GCC misses this?
@@ -494,14 +750,14 @@ void aADPCMdecImpl(uint8_t flags, ADPCM_STATE state) {
 #endif
         nbytes -= 16 * sizeof(int16_t);
     }
-    memcpy(state, out - 16, 16 * sizeof(int16_t));
+    mixer_copy16(state, out - 16, 16 * sizeof(int16_t));
 }
 
-void aResampleImpl(uint8_t flags, uint16_t pitch, RESAMPLE_STATE state) {
+AUDIO_IRAM void aResampleImpl(uint8_t flags, uint16_t pitch, RESAMPLE_STATE state) {
     int16_t tmp[16];
-    int16_t *in_initial = BUF_S16(rspa.in);
-    int16_t *in = in_initial;
-    int16_t *out = BUF_S16(rspa.out);
+    int16_t *restrict in_initial = BUF_S16(rspa.in);
+    int16_t *restrict in = in_initial;
+    int16_t *restrict out = BUF_S16(rspa.out);
     int nbytes = ROUND_UP_16(rspa.nbytes);
     uint32_t pitch_accumulator;
     int i;
@@ -987,7 +1243,7 @@ void aEnvMixerImpl(uint16_t in_addr, uint16_t n_samples, bool swap_reverb,
     } while (n > 0);
 }
 #else
-void aEnvMixerImpl(uint8_t flags, ENVMIX_STATE state) {
+AUDIO_IRAM void aEnvMixerImpl(uint8_t flags, ENVMIX_STATE state) {
     int16_t *in = BUF_S16(rspa.in);
     int16_t *dry[2] = {BUF_S16(rspa.out), BUF_S16(rspa.dry_right)};
     int16_t *wet[2] = {BUF_S16(rspa.wet_left), BUF_S16(rspa.wet_right)};
@@ -1188,13 +1444,11 @@ void aEnvMixerImpl(uint8_t flags, ENVMIX_STATE state) {
         step_diff[0] = rspa.vol[0] * (rate[0] - 0x10000) / 8;
         step_diff[1] = rspa.vol[0] * (rate[1] - 0x10000) / 8;
 
-        for (i = 0; i < 8; i++) {
-            vols[0][i] = clamp32((int64_t)(rspa.vol[0] << 16) + step_diff[0] * (i + 1));
-            vols[1][i] = clamp32((int64_t)(rspa.vol[1] << 16) + step_diff[1] * (i + 1));
-        }
+        env_init_vols(rspa.vol[0], step_diff[0], vols[0]);
+        env_init_vols(rspa.vol[1], step_diff[1], vols[1]);
     } else {
-        memcpy(vols[0], state, 32);
-        memcpy(vols[1], state + 16, 32);
+        mixer_copy16(vols[0], state, 32);
+        mixer_copy16(vols[1], state + 16, 32);
         target[0] = state[32];
         target[1] = state[35];
         rate[0] = (state[33] << 16) | (uint16_t)state[34];
@@ -1243,8 +1497,8 @@ void aEnvMixerImpl(uint8_t flags, ENVMIX_STATE state) {
         } while (nbytes > 0);
     }
 
-    memcpy(state, vols[0], 32);
-    memcpy(state + 16, vols[1], 32);
+    mixer_copy16(state, vols[0], 32);
+    mixer_copy16(state + 16, vols[1], 32);
     state[32] = target[0];
     state[35] = target[1];
     state[33] = (int16_t)(rate[0] >> 16);

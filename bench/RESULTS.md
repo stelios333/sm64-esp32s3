@@ -22,6 +22,45 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-16 (audio pass)  PIE mixer functions in IRAM: synth 7.89 -> 4.76 ms/frame
+
+Board-only audio pass on top of `fe7e82d` (BOB 30 frames,
+`tdeck-soft-160x2-nosky`, `-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_FRAME_PROFILE`,
+22.05 kHz, reverb off, draw distance 6000). All temporary profiling counters
+and the randomized on-board mixer selftest were removed before the final A/B.
+
+### Clean A/B (160x2 profile build, 3 blocks/frame)
+
+| audio synth (core 0) | before | after run 1 | after run 2 |
+|---|---:|---:|---:|
+| wall | 7.888 ms/frame | **4.807** | **4.723** |
+| dropped | 0 | **0** | **0** |
+| frame checksum | `13a47a70` | **`13a47a70`** | **`13a47a70`** |
+
+The final build is 3.08-3.17 ms/frame (39-40 %) faster than the clean baseline.
+The host mixer harness still hashes
+`adpcm=35e396e2 resample=30d03259 env=236243b2`, and an on-board randomized
+ADPCM/envelope selftest against the scalar references reported `fails=0`.
+
+### What changed
+
+- **Mixer hot paths in IRAM.** `aEnvMixerImpl`, `aADPCMdecImpl`,
+  `aResampleImpl`, `env_init_vols` and `adpcm_expand_table` now run from IRAM
+  instead of flash. The audio task overlaps the core-1 rasteriser, and shared
+  cache pressure was inflating even tiny mixer calls; moving these five
+  functions took the largest single bite out of synth time.
+- **Vector ADPCM and table expansion.** PIE `vsmulas.s16.qacc` decodes 16
+  samples per block from pre-expanded predictor rows with a scalar fallback for
+  saturation-wrapping blocks; the expanded rows are built with PIE sliding
+  windows and lazily rebuilt after `aLoadADPCM`.
+- **Envelope ramp setup.** `env_init_vols` is rolled instead of unrolled, so
+  the per-channel 16.16 volume ramp stays compact.
+- **DRAM for IRAM.** `MAX_INTERNAL_AUDIO_NOTES` is reduced from 20 to 10 to
+  match the port's 10-voice cap and make room for the IRAM placement; presets
+  above 10 still fall back to the PSRAM pool.
+
+---
+
 ## 2026-12-16  160x2 front-end attribution: LUT for G_SETCOMBINE and a single clip-flag store
 
 Board-only investigation on top of `707964a` (BOB 30 frames,
