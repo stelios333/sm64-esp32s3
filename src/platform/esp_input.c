@@ -299,6 +299,7 @@ struct key_binding {
 
 static const struct key_binding s_bindings[] = {
     {"l", ESP_INPUT_A, 0, 0, "A jump"},
+    {"space", ESP_INPUT_A, 0, 0, "A jump (alternate)"},
     {"j", ESP_INPUT_B, 0, 0, "B punch/grab"},
     {"k", ESP_INPUT_Z, 0, 0, "Z crouch/pound"},
     {"enter", ESP_INPUT_START, 0, 0, "Start"},
@@ -537,6 +538,19 @@ static void selftest_bit(const char *label, uint32_t keys_lo, uint32_t keys_hi) 
             (unsigned) keys_hi, (unsigned) keys_lo, (unsigned) b, (int) sx, (int) sy);
 }
 
+static void selftest_combination(const char *label, const char *key_a,
+                                 const char *key_b) {
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    for (size_t i = 0; i < N_BINDINGS; i++) {
+        if (strcmp(s_bindings[i].key, key_a) == 0 ||
+            strcmp(s_bindings[i].key, key_b) == 0) {
+            selftest_add_bit(&lo, &hi, s_binding_bit[i]);
+        }
+    }
+    selftest_bit(label, lo, hi);
+}
+
 void esp_input_selftest(void) {
     ESP_LOG("[input] selftest: expect A=8000 B=4000 Z=2000 START=1000 L=20 R=10\n");
     for (size_t i = 0; i < N_BINDINGS; i++) {
@@ -547,16 +561,8 @@ void esp_input_selftest(void) {
             selftest_bit(s_bindings[i].key, lo, hi);
         }
     }
-    uint32_t lo = 0;
-    uint32_t hi = 0;
-    selftest_add_bit(&lo, &hi, s_binding_bit[0]);
-    selftest_add_bit(&lo, &hi, s_binding_bit[1]);
-    selftest_bit("l+j", lo, hi);
-    lo = 0;
-    hi = 0;
-    selftest_add_bit(&lo, &hi, s_binding_bit[8]);
-    selftest_add_bit(&lo, &hi, s_binding_bit[6]);
-    selftest_bit("w+d", lo, hi);
+    selftest_combination("l+j", "l", "j");
+    selftest_combination("w+d", "w", "d");
 }
 #endif
 

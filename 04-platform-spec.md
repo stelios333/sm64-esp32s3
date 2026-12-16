@@ -209,7 +209,7 @@ is built around four discrete C-button presses.
 | N64 | T-Deck | Notes |
 |---|---|---|
 | Stick | `W` `A` `S` `D` | digital, full deflection; diagonals work |
-| A | `L` | jump |
+| A | `L` or `Space` | jump |
 | B | `J` | punch / kick / grab |
 | Z | `K` | crouch / ground pound |
 | Start | `Enter` | |
@@ -301,7 +301,7 @@ runtime behaviour:
 
 - `-DESP_INPUT_SELFTEST` prints every binding decoded from a synthetic
   matrix at boot. This is how the mapping was checked without pressing
-  anything: it prints `l -> btn=8000`, `w+d -> stick=127,127` and so on.
+  anything: it prints `l -> btn=8000`, `space -> btn=8000`, `w+d -> stick=127,127` and so on.
 - `-DESP_INPUT_TRACE` logs the key mask and decoded buttons on every change,
   plus the average I²C read time.
 

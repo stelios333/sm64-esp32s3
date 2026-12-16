@@ -441,7 +441,7 @@ and a key that never appears here is an I2C or firmware-mode bug. The same
 switch prints the average I²C read time (expect ~380 µs at 400 kHz).
 
 **3. Does the game act on it?** Watch the screen. The attract mode ends when
-Start is pressed; in-game, L (`l`) should jump. If the decode is right but the
+Start is pressed; in-game, L (`l`) or Space should jump. If the decode is right but the
 game ignores it, the suspect is `gControllerBits` — if `osContInit()` never set
 it, `read_controller_inputs()` skips the pad and `run_demo_inputs()` keeps
 overriding it.
@@ -879,7 +879,7 @@ use them as anchors:
 - Dialog box renders with correct font and the "Press B to read sign" prompt.
 - The game reaches Bob-omb Battlefield and Mario stands on the ground.
 - Title screen: pressing **Start** (`Enter`) ends the attract demo and starts
-  a new file; in-game, **`L`** jumps and **`WASD`** walks. If the screen moves
+  a new file; in-game, **`L`** or **`Space`** jumps and **`WASD`** walks. If the screen moves
   but Mario does not, input is not reaching `OSContPad` (§5.aa).
 
 If any of those fail, the bug is upstream of the rasteriser (game logic, assets,
@@ -992,7 +992,7 @@ watchdog returns, check the core dump: `audio_synth` blocked at
 `esp_pc_main.c` (the kick semaphore) with notes <=10 and `slow 0` means the
 mixer is not the problem, even if the WDT line names `audio_out`.
 
-**Held keys.** If holding `l` makes Mario jump repeatedly, the frame is
+**Held keys.** If holding `l` or `Space` makes Mario jump repeatedly, the frame is
 shorter than the 20 ms input poll and the accumulator-only path is back. The
 frame's key state must be `accumulator | live matrix` (both the live and
 accumulator masks are split into low/high 32-bit words because the 5×7 matrix
