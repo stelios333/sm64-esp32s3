@@ -43,12 +43,26 @@ Other environments in `platformio.ini` are measurement/development builds and
 stop after 120 frames. Build without `-t upload` first if you only want to
 compile.
 
+## Performance
+
+All numbers are from the T-Deck at the standard 120-frame `LEVEL_BOB` test
+(`SM64_BOOT_LEVEL=LEVEL_BOB`, no free-run):
+
+| Build | Resolution | Engine time | Frame rate | Checksum |
+|---|---|---:|---:|---|
+| `tdeck-soft-160x2-nosky` | 160×120, doubled | ~50.3 ms/frame | ~19.8 fps | `13c298d1` |
+| `tdeck-soft-nosky` | 320×240 | ~82.0 ms/frame | ~12.2 fps | `4ee559ee` |
+
+The 160×120 build is the recommended play configuration. These are the
+120-frame measurement builds; see [`bench/RESULTS.md`](bench/RESULTS.md) for
+the full breakdown and more configurations.
+
 ## Controls
 
 | N64 input | T-Deck |
 |---|---|
 | Stick | `W` `A` `S` `D` |
-| A — jump | `L` |
+| A — jump | `L` or `Space` |
 | B — punch / grab | `J` |
 | Z — crouch / ground pound | `K` |
 | Start | `Enter` |
