@@ -22,6 +22,69 @@ Append a section per measurement run. This file is the project's memory: every
 
 ---
 
+## 2026-12-16  160x2 front-end attribution: LUT for G_SETCOMBINE and a single clip-flag store
+
+Board-only investigation on top of `707964a` (BOB 30 frames,
+`tdeck-soft-160x2-nosky`, `-DSM64_BOOT_LEVEL=LEVEL_BOB -DESP_FRAME_PROFILE`,
+22.05 kHz, reverb off, draw distance 6000). Temporary CCOUNT/opcode
+instrumentation was added for attribution and then removed before the numbers
+below.
+
+### Fresh split (baseline, clean profile build)
+
+| bucket | ms/frame | share of engine |
+|---|---:|---:|
+| raster | 23.05 | 40.2 % |
+| display-list walk | 17.66 | 30.8 % |
+| - vertex | 8.13 | 14.2 % |
+| - tri setup | 5.13 | 9.0 % |
+| - decode | 4.40 | 7.7 % |
+| game logic | 12.99 | 22.7 % |
+| clear | 2.02 | 3.5 % |
+| fill | 1.60 | 2.8 % |
+| **engine** | **57.32** | **100 %** |
+| audio synth (core 0) | 7.99 | overlapped |
+
+Attribution detail (all temporary, not shipped):
+
+- **Vertex (8.1 ms)** splits into transform+loads **4.33**, lighting **1.74**,
+  clip flags + `1/w` + stores **2.06 ms**. Software prefetching the next `Vtx`
+  line via an inline `l32i` measured slower (vertex 8.13 -> 8.58 ms) and a
+  full matrix snapshot into locals also regressed (8.63 ms), so both were
+  reverted.
+- **Tri setup (5.1 ms)** is ~3.3 ms in `gfx_push_triangle` (state/combiner/
+  texture checks ~2.2, VBO pack ~1.3) and ~1.9 ms in cull/clip/call overhead.
+  Most texture changes still trigger a `gfx_flush()`: 50 texture-changed events
+  and 49 cache hits per frame, one miss.
+- **Decode (4.4 ms)** per-opcode timing (excluding nested `G_DL`) put `G_MTX`
+  at ~0.6 ms, `G_TEXRECT` (direct HUD pixels) at ~0.67 ms, and `G_SETCOMBINE`
+  at **0.55 ms** — the last because `color_comb_component()` was an
+  out-of-line switch called 8x per command (520 calls/frame).
+
+### Change and A/B (clean profile build)
+
+- `color_comb_component()` is now an inline 16-entry LUT. `G_SETCOMBINE`
+  measured 0.55 -> 0.12 ms/frame and decode 4.40 -> 4.07 ms/frame.
+- `gfx_sp_vertex()` accumulates `clip_rej` in a local and stores once instead
+  of up to six read-modify-writes through `LoadedVertex` (vertex 8.13 -> 8.07,
+  within run noise but no downside).
+
+| clean 160x2 profile | before | after |
+|---|---:|---:|
+| engine | 57.316 ms | **56.813 ms** |
+| decode | 4.401 ms | **4.065 ms** |
+| vertex | 8.127 ms | 8.070 ms |
+| tri setup | 5.130 ms | 5.152 ms |
+| raster | 23.045 ms | 23.078 ms |
+| checksum | `13a47a70` | **`13a47a70`** |
+
+The run-to-run engine spread is ~0.5 ms, so the LUT win is the solid part of
+the total; the decoded-bucket delta and opcode measurement are direct. Front
+end is still the next target: push-state caching/texture-flush reduction, then
+matrix decode and vertex transform memory latency.
+
+---
+
 ## 2026-12-15 (audio pass)  PIE envelope mixer, DMA bypass, aligned buffers: synth 15.13 -> 7.97 ms
 
 Board-only pass on top of `a5a5111` (BOB 30 frames, `tdeck-soft-160x2-nosky`,
