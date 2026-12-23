@@ -31,6 +31,7 @@ target the T-Deck and are compiled from the same sources; only flags differ.
 | `tdeck-soft-160x2` | 160×120, doubled to 320×240 | 30 | **yes** | Cheap playable mode; reverb on. |
 | `tdeck-soft-nosky` | 320×240 | 30 | no | No sky, no fog, draw distance 6000. |
 | `tdeck-soft-160x2-nosky` | 160×120, doubled | 30 | **yes** | **Default benchmark build** (with BOB boot flag); 160×2 plus no sky/fog, reverb off, draw distance 6000. |
+| `tdeck-soft-160x2-nosky-demo` | 160×120, doubled | free-run | **yes** | Same as `tdeck-soft-160x2-nosky` but with `-DSM64_FREE_RUN -DSM64_DEMO_TAS`: plays the embedded input feed in `src/platform/esp_demo_tas.c` through `controller_recorded_tas.c`. |
 | `tdeck-soft-dump` | 320×240 | 30 | no | Dumps the whole RGB565 framebuffer at the end (image gate, ~30 s of UART; not a timing build). |
 | `tdeck` | — | — | — | Board profile only; not a runnable game build. |
 

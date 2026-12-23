@@ -17,6 +17,10 @@
 
 #include "esp_input.h"
 #include "sm64_log.h"
+#ifdef SM64_DEMO_TAS
+#include "pc/controller/controller_recorded_tas.h"
+#include "esp_demo_tas.h"
+#endif
 
 // The bit values are duplicated in esp_input.h so that the input module does
 // not have to include ultra64.h; make sure they have not drifted.
@@ -32,11 +36,19 @@ _Static_assert(ESP_INPUT_L == CONT_L, "CONT_L");
 _Static_assert(ESP_INPUT_R == CONT_R, "CONT_R");
 
 s32 osContInit(UNUSED OSMesgQueue *mq, u8 *controllerBits, UNUSED OSContStatus *status) {
+#ifdef SM64_DEMO_TAS
+    controller_recorded_tas.init();
+    *controllerBits = 1;  // one controller in port 0
+    ESP_LOG("[input] demo TAS playback (%u frames, loop at %u)\n",
+            (unsigned) gEspDemoTasFrameCount, (unsigned) gEspDemoTasLoopFrame);
+    return 0;
+#else
     const bool kb = esp_input_init();
     *controllerBits = 1;  // one controller in port 0
     ESP_LOG("[input] keyboard %s, buttons on keyboard, C buttons on trackball\n",
             kb ? "present" : "NOT FOUND");
     return 0;
+#endif
 }
 
 s32 osContStartReadData(UNUSED OSMesgQueue *mesg) {
@@ -44,6 +56,13 @@ s32 osContStartReadData(UNUSED OSMesgQueue *mesg) {
 }
 
 void osContGetReadData(OSContPad *pad) {
+    pad->button = 0;
+    pad->stick_x = 0;
+    pad->stick_y = 0;
+    pad->errnum = 0;
+#ifdef SM64_DEMO_TAS
+    controller_recorded_tas.read(pad);
+#else
     uint16_t buttons = 0;
     int8_t sx = 0;
     int8_t sy = 0;
@@ -52,5 +71,5 @@ void osContGetReadData(OSContPad *pad) {
     pad->button = buttons;
     pad->stick_x = sx;
     pad->stick_y = sy;
-    pad->errnum = 0;
+#endif
 }

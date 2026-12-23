@@ -148,6 +148,17 @@ uint32_t esp_display_wait_us;
 #define ESP_DISPLAY_SCALE 1
 #endif
 
+// The 160x2 build writes its staging buffer in the panel's byte order so the
+// push task can hand it straight to the SPI DMA engine (writePixelsDMA with
+// swap=false, no CPU copy). The staging pass already touches every pixel, so
+// the byte swap is free there; doing it during the push instead costs a full
+// read/copy of the 150 KB frame.
+#if (ESP_DISPLAY_SCALE == 2) && !defined(ESP_SOFT_ARGB8888)
+#define STAGING_PRE_SWAPPED 1
+#else
+#define STAGING_PRE_SWAPPED 0
+#endif
+
 static inline uint16_t to_565(const soft_pixel_t p) {
 #ifdef ESP_SOFT_ARGB8888
     const uint32_t v = p;
@@ -169,6 +180,32 @@ static void stage_frame(const soft_pixel_t *src, uint16_t *dst, int w, int h) {
 #else
     memcpy(dst, src, (size_t) w * (size_t) h * sizeof(uint16_t));
 #endif
+#elif STAGING_PRE_SWAPPED && (ESP_DISPLAY_SCALE == 2)
+    const int out_w = w * 2;
+    for (int y = 0; y < h; y++) {
+        const soft_pixel_t *s = src + (size_t) y * (size_t) w;
+        uint16_t *d0 = dst + (size_t) (y * 2) * (size_t) out_w;
+        uint16_t *d1 = d0 + out_w;
+        int x = 0;
+        for (; x + 1 < w; x += 2) {
+            const uint32_t sp0 = __builtin_bswap16((uint16_t) s[x]);
+            const uint32_t sp1 = __builtin_bswap16((uint16_t) s[x + 1]);
+            const uint32_t v0 = sp0 | (sp0 << 16);
+            const uint32_t v1 = sp1 | (sp1 << 16);
+            uint32_t *q0 = (uint32_t *) (d0 + x * 2);
+            uint32_t *q1 = (uint32_t *) (d1 + x * 2);
+            q0[0] = v0;
+            q0[1] = v1;
+            q1[0] = v0;
+            q1[1] = v1;
+        }
+        if (x < w) {
+            const uint32_t sp = __builtin_bswap16((uint16_t) s[x]);
+            const uint32_t v = sp | (sp << 16);
+            *(uint32_t *) (d0 + x * 2) = v;
+            *(uint32_t *) (d1 + x * 2) = v;
+        }
+    }
 #else
     const int out_w = w * ESP_DISPLAY_SCALE;
     for (int y = 0; y < h; y++) {
@@ -266,6 +303,21 @@ static SemaphoreHandle_t sFreeSem[2];      // per framebuffer: conversion finish
 static SemaphoreHandle_t sPushDoneSem;     // push task -> main: staging buffer free
 static TaskHandle_t sPushTask;
 
+static void push_pixels(const uint16_t *src, int out_w, int out_h) {
+    const uint32_t pixels = (uint32_t) out_w * (uint32_t) out_h;
+    sDisplay.startWrite();
+    sDisplay.setAddrWindow(0, 0, out_w, out_h);
+#if STAGING_PRE_SWAPPED
+    // The staging buffer is already in panel byte order: let the SPI DMA read
+    // it directly instead of byte-swapping into the internal flip buffers.
+    sDisplay.writePixelsDMA(src, pixels, false);
+    sDisplay.waitDMA();
+#else
+    sDisplay.writePixels(src, pixels, true);
+#endif
+    sDisplay.endWrite();
+}
+
 static void push_task(void *) {
     for (;;) {
         xSemaphoreTake(sJobSem, portMAX_DELAY);
@@ -273,7 +325,6 @@ static void push_task(void *) {
 
         const int out_w = job.width * ESP_DISPLAY_SCALE;
         const int out_h = job.height * ESP_DISPLAY_SCALE;
-        const uint32_t pixels = (uint32_t) out_w * (uint32_t) out_h;
         const int64_t t0 = esp_timer_get_time();
         const uint16_t *src;
         if (job.buffer != NULL) {
@@ -291,10 +342,7 @@ static void push_task(void *) {
             xSemaphoreGive(sFreeSem[job.fb_index]);
         }
 
-        sDisplay.startWrite();
-        sDisplay.setAddrWindow(0, 0, out_w, out_h);
-        sDisplay.writePixels(src, pixels, true);
-        sDisplay.endWrite();
+        push_pixels(src, out_w, out_h);
         const int64_t t2 = esp_timer_get_time();
 
         if (job.buffer == NULL) {
@@ -503,7 +551,7 @@ void esp_display_present(const soft_pixel_t *fb, int width, int height) {
     const int64_t t0 = esp_timer_get_time();
     stage_frame(fb, sFrame565, width, height);
     const int64_t t1 = esp_timer_get_time();
-    sDisplay.pushImage(0, 0, out_w, out_h, sFrame565);
+    push_pixels(sFrame565, out_w, out_h);
     const int64_t t2 = esp_timer_get_time();
     esp_display_conv_us += (uint32_t) (t1 - t0);
     esp_display_push_us += (uint32_t) (t2 - t1);
@@ -561,10 +609,14 @@ int esp_display_verify(const soft_pixel_t *fb, int width, int height) {
     uint32_t first_sent = 0;
     uint32_t first_got = 0;
     for (uint32_t i = 0; i < pixels; i++) {
-        if (sFrame565[i] != sReadback[i]) {
+        uint16_t sent = sFrame565[i];
+#if STAGING_PRE_SWAPPED
+        sent = __builtin_bswap16(sent);
+#endif
+        if (sent != sReadback[i]) {
             if (bad == 0) {
                 first_bad = i;
-                first_sent = sFrame565[i];
+                first_sent = sent;
                 first_got = sReadback[i];
             }
             bad++;

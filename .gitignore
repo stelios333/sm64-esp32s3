@@ -17,3 +17,6 @@ __pycache__/
 # Generated from sm64/baserom.us.z64 by tools/gen_assets.sh. Contains
 # ROM-derived game assets; never commit it.
 /gen/
+
+# Slop documentation
+0*.md

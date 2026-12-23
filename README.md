@@ -1,61 +1,49 @@
 # Super Mario 64 on the T-Deck (ESP32-S3)
 
-A port of the Super Mario 64 decompilation to the LilyGo T-Deck
+A vibe-coded port of the Super Mario 64 decomp to the LilyGo T-Deck
 (ESP32-S3, 16 MB flash, 8 MB PSRAM, 320×240 display).
 
 The port uses a fixed-point software rasteriser, the T-Deck keyboard and
 trackball for input, and I²S audio through the MAX98357A amplifier on the
 T-Deck Plus. Saves persist in flash via NVS.
 
+## Screenshots
+![Alt text](screenshots/BOB.jpg "BOB")
+![Alt text](screenshots/castle_grounds.jpg "Castle grounds")
+![Alt text](screenshots/goddard.jpg "Mario head")
 ## Requirements
 
 - LilyGo T-Deck with ESP32-S3, 16 MB flash and 8 MB PSRAM (tested on the
   T-Deck Plus for audio)
 - PlatformIO CLI
 - Host `make`, a C/C++ compiler and Python 3 for the first-time asset build
-- A US Super Mario 64 ROM (SHA-1
+- A **LEGALLY OBTAINED** US Super Mario 64 ROM (SHA-1
   `9bef1128717f958171a4afac3ed78ee2bb4e86ce`), placed at
   `sm64/baserom.us.z64`
 
-No copyrighted game assets are included in this repository. On the first
-build, the game assets are generated from your ROM into `gen/`, which is
-ignored by git. Keep `sm64/baserom.us.z64` out of commits.
+No compiled binary and no copyrighted game assets are included in this repository. On the first
+build, the game assets are generated from your ROM into `gen/`.
 
 ## Build and flash
-
-Connect the T-Deck over USB and adjust the port if needed (`/dev/ttyACM0` on
-Linux):
-
+**Recommended configuration:**\
+160×120, sky/fog disabled, audio reverb off:
 ```sh
-# Playable 320×240 build (free-running, no frame limit)
-pio run -e tdeck-soft-run -t upload --upload-port /dev/ttyACM0
+PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN" pio run -e tdeck-soft-160x2-nosky -t upload
 ```
-
-For the faster, lower-resolution play build (160×120 doubled to the full
-panel, sky/fog disabled, audio reverb off):
-
+(Much) slower 320x240 build:
 ```sh
-PLATFORMIO_BUILD_FLAGS="-DSM64_FREE_RUN" \
-  pio run -e tdeck-soft-160x2-nosky -t upload --upload-port /dev/ttyACM0
+pio run -e tdeck-soft-run -t upload
 ```
-
-Other environments in `platformio.ini` are measurement/development builds and
-stop after 120 frames. Build without `-t upload` first if you only want to
-compile.
+Check `platformio.ini` for more build configurations/flags.
 
 ## Performance
 
-All numbers are from the T-Deck at the standard 120-frame `LEVEL_BOB` test
-(`SM64_BOOT_LEVEL=LEVEL_BOB`, no free-run):
+| Build | Resolution | Engine time | Frame rate
+|---|---|---:|---:|
+| `tdeck-soft-160x2-nosky` | 160×120, doubled | ~30-60 ms/frame | ~16-30 fps
+| `tdeck-soft-nosky` | 320×240 | ~60-80 ms/frame | ~10-16 fps
 
-| Build | Resolution | Engine time | Frame rate | Checksum |
-|---|---|---:|---:|---|
-| `tdeck-soft-160x2-nosky` | 160×120, doubled | ~50.3 ms/frame | ~19.8 fps | `13c298d1` |
-| `tdeck-soft-nosky` | 320×240 | ~82.0 ms/frame | ~12.2 fps | `4ee559ee` |
-
-The 160×120 build is the recommended play configuration. These are the
-120-frame measurement builds; see [`bench/RESULTS.md`](bench/RESULTS.md) for
-the full breakdown and more configurations.
+For more detailed benchmarks check [`bench/RESULTS.md`](bench/RESULTS.md).
 
 ## Controls
 
@@ -92,12 +80,23 @@ The tool extracts/rebuilds the save from the `nvs` partition's `sm64/eeprom`
 blob, so normal firmware uploads don't affect saves. A full chip erase or the
 `-DESP_SAVE_WIPE` debug build erases saves.
 
-## Documentation
+## Known issues
+In-game text is illegible at 160x120, file select screen background is too far back so it is culled (not rendered).
 
-The engineering notes live alongside the code:
+## Contributing
+Pull requests are welcome especially those adding support for new boards/devices. 
+Ensure you don't accidentally include copyrighted assets in your commits.\
+AI-assisted PRs are permitted as long as:
+1. You disclose its usage in the PR description.
+2. You know what you're doing.
+3. The PR body/description is written by YOU to prove so. \
 
-- [`01-architecture.md`](01-architecture.md) — system design
-- [`04-platform-spec.md`](04-platform-spec.md) — display, input, audio, storage
-- [`08-testing-and-debug.md`](08-testing-and-debug.md) — testing and debugging
-- [`bench/RESULTS.md`](bench/RESULTS.md) — on-device measurements
-- [`00-decisions.md`](00-decisions.md) — design decisions
+Low-effort "slop" PRs will be immediately closed without further notice.
+
+## Support This Project
+If you find this project helpful, consider supporting it with cryptocurrency:
+| | |
+|---|---|
+| **Bitcoin (BTC)** | `bc1qsq7kfs7w2j4de52807awzp0juqg7e3x6y9lwes` |
+| **Ethereum (ETH)** | `0xc5707465ABeec5Fe0886ce7D295949104cE44B9b` |
+| **Solana (SOL)** | `CHjduKqcPG1RHz7gMpAR18fwH7VQB2qRyRbovqwgdyk2` |
