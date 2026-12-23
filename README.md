@@ -8,9 +8,12 @@ trackball for input, and I²S audio through the MAX98357A amplifier on the
 T-Deck Plus. Saves persist in flash via NVS.
 
 ## Screenshots
-<img src="screenshots/BOB.jpg" alt="BOB" width="200"/>
-<img src="screenshots/castle_grounds.jpg" alt="Castle grounds" width="200"/>
-<img src="screenshots/goddard.jpg" alt="Mario head" width="200"/>
+<p float="left">
+  <img src="screenshots/BOB.jpg" alt="BOB" width="200"/>
+  <img src="screenshots/castle_grounds.jpg" alt="Castle grounds" width="200"/>
+  <img src="screenshots/goddard.jpg" alt="Mario head" width="200"/>
+</p>
+
 ## Requirements
 
 - LilyGo T-Deck with ESP32-S3, 16 MB flash and 8 MB PSRAM (tested on the
